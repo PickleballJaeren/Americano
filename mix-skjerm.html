@@ -780,6 +780,10 @@ function startLyttere(id) {
 }
 
 // ── Klokke ───────────────────────────────────────────────
+// Kalles etter hver render (klokke-elementet tegnes på nytt), men kun ÉN
+// setInterval opprettes — tidligere ble det lagt til et nytt intervall ved
+// hver render, som hopet seg opp gjennom økten.
+var _klokkeIntervall; // var uten startverdi: startKlokke() kalles før denne linjen kjøres
 function startKlokke() {
   function oppdater() {
     const el = document.getElementById('klokke');
@@ -791,7 +795,7 @@ function startKlokke() {
     }
   }
   oppdater();
-  setInterval(oppdater, 10000);
+  if (!_klokkeIntervall) _klokkeIntervall = setInterval(oppdater, 10000);
 }
 
 // ── FULLSKJERM ────────────────────────────────────────────

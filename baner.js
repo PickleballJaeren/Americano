@@ -23,6 +23,20 @@ import { app, erMix, erKval } from './state.js';
 import { getParter, erSingelBane, hentParter } from './rotasjon.js';
 import { UBEGRENSET_RUNDER } from './konstanter.js';
 import { visMelding, visFBFeil, escHtml } from './ui.js';
+import { getAlleOktKamper } from './lyttere.js';
+
+/**
+ * Alle kamper i aktiv økt — fra den levende kamp-lytteren (mix/kval) når den
+ * har ferske data, ellers én getDocs. Sparer en full lesing av øktens kamper.
+ */
+async function _hentAlleOktKamper() {
+  const fraLytter = getAlleOktKamper();
+  if (fraLytter) return fraLytter;
+  const snap = await getDocs(
+    query(collection(db, SAM.KAMPER), where('treningId', '==', app.treningId))
+  );
+  return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+}
 
 const erMixEllerKval = () => erMix() || erKval();
 
@@ -2019,10 +2033,7 @@ export async function apneMixRedigerModal() {
   modal.style.display = 'flex';
 
   try {
-    const snap = await getDocs(
-      query(collection(db, SAM.KAMPER), where('treningId', '==', app.treningId))
-    );
-    const alleKamper = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    const alleKamper = await _hentAlleOktKamper();
 
     // Grupper per runde
     const perRunde = {};
@@ -2108,11 +2119,14 @@ export async function apneMixRedigerKamp(kampId) {
   if (!db || !kampId) return;
 
   try {
-    const snap = await getDocs(
-      query(collection(db, SAM.KAMPER), where('treningId', '==', app.treningId))
-    );
-    const kamp = snap.docs.map(d => ({ id: d.id, ...d.data() })).find(k => k.id === kampId);
-    if (!kamp) { visMelding('Fant ikke kampen.', 'feil'); return; }
+    // Hent kun den ene kampen (1 lesing) — eller fra lytteren (0 lesinger) —
+    // i stedet for å lese alle øktens kamper for å finne én.
+    let kamp = getAlleOktKamper()?.find(k => k.id === kampId) ?? null;
+    if (!kamp) {
+      const snap = await getDoc(doc(db, SAM.KAMPER, kampId));
+      if (snap.exists()) kamp = { id: snap.id, ...snap.data() };
+    }
+    if (!kamp || kamp.treningId !== app.treningId) { visMelding('Fant ikke kampen.', 'feil'); return; }
 
     _mixRkAktivKampId = kampId;
     _mixRkMaksPoeng   = kamp.maksPoeng ?? app.poengPerKamp ?? 15;
@@ -2315,10 +2329,7 @@ export async function visSluttfaseModal() {
   modal.style.display = 'flex';
 
   try {
-    const snap = await getDocs(
-      query(collection(db, SAM.KAMPER), where('treningId', '==', app.treningId))
-    );
-    const kamper = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    const kamper = await _hentAlleOktKamper();
 
     const poengMap = {};
     const kampTeller = {};

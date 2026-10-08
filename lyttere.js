@@ -6,12 +6,75 @@ import {
   collection, doc,
   query, where, orderBy, onSnapshot,
 } from './firebase.js';
-import { app } from './state.js';
+import { app, erMix, erKval } from './state.js';
 import { visFBFeil } from './ui.js';
 
 // ── Interne referanser til avmeldingsfunksjoner ──────────
 let spillerLytterAvmeld = null;
 let kampLytterAvmeld    = null;
+
+// Tilstand for kamp-lytteren — gjør det mulig å gjenbruke data som
+// allerede er mottatt i stedet for å hente de samme kampene på nytt med getDocs.
+let _kampLytterModus     = null;  // 'runde' | 'okt'
+let _kampLytterTreningId = null;
+let _kampLytterRunde     = null;
+let _kampLytterCallbacks = {};
+let _sisteKampDocs       = null;  // siste mottatte dokumenter (hele økten i 'okt'-modus)
+let _kampDataBekreftet   = false; // true når minst ett snapshot er bekreftet av serveren
+let _kampLytterGen       = 0;     // økes ved hver ny lytter — ignorerer utdaterte snapshots
+
+/** Filtrerer mottatte kamper til gjeldende runde og sender dem videre. */
+function _emitRundeKamper() {
+  if (!_sisteKampDocs) return;
+  const kamper = _kampLytterModus === 'okt'
+    ? _sisteKampDocs.filter(k => k.rundeNr === app.runde)
+    : _sisteKampDocs;
+  _kampLytterCallbacks.onKamper?.(kamper);
+}
+
+/**
+ * Returnerer ALLE kamper i aktiv økt fra den levende lytteren (mix/kval),
+ * eller null hvis lytteren ikke har ferske, server-bekreftede data.
+ * Brukes i stedet for getDocs(treningId) — sparer én full lesing av
+ * øktens kamper per enhet per runde.
+ */
+export function getAlleOktKamper() {
+  if (_kampLytterModus !== 'okt' || !_kampDataBekreftet || !kampLytterAvmeld) return null;
+  if (_kampLytterTreningId !== app.treningId) return null;
+  return _sisteKampDocs.map(k => ({ ...k }));
+}
+
+/**
+ * Returnerer kampene i GJELDENDE runde fra den levende lytteren, eller null
+ * hvis lytteren ikke har ferske, server-bekreftede data for denne runden.
+ */
+export function getRundeKamperFraLytter() {
+  if (!_kampDataBekreftet || !kampLytterAvmeld) return null;
+  if (_kampLytterTreningId !== app.treningId) return null;
+  if (_kampLytterModus === 'okt') {
+    return _sisteKampDocs.filter(k => k.rundeNr === app.runde).map(k => ({ ...k }));
+  }
+  if (_kampLytterRunde !== app.runde) return null;
+  return _sisteKampDocs.map(k => ({ ...k }));
+}
+
+function _stoppKampLytter() {
+  _kampLytterGen++;
+  if (kampLytterAvmeld) { try { kampLytterAvmeld(); } catch (_) {} kampLytterAvmeld = null; }
+  _kampLytterModus     = null;
+  _kampLytterTreningId = null;
+  _kampLytterRunde     = null;
+  _sisteKampDocs       = null;
+  _kampDataBekreftet   = false;
+}
+
+/** true når spiller-lytteren er aktiv. */
+export function harSpillerLytter() { return !!spillerLytterAvmeld; }
+
+/** Stopper spiller-lytteren (f.eks. ved klubbytte). */
+export function stoppSpillerLytter() {
+  if (spillerLytterAvmeld) { try { spillerLytterAvmeld(); } catch (_) {} spillerLytterAvmeld = null; }
+}
 
 // ════════════════════════════════════════════════════════
 // SPILLER-LYTTER
@@ -51,18 +114,46 @@ export function lyttPaaSpillere(aktivKlubbId, callbacks = {}) {
 // ════════════════════════════════════════════════════════
 export function startKampLytter(callbacks = {}) {
   if (!db || !app.treningId) return;
-  if (kampLytterAvmeld) { try { kampLytterAvmeld(); } catch (_) {} kampLytterAvmeld = null; }
 
+  // Mix/kvalifisering: lytt på ALLE kamper i økten med én lytter som
+  // beholdes hele økten. Ved ny runde filtreres de mottatte dataene lokalt
+  // i stedet for å starte en ny lytter + lese hele økten med getDocs
+  // i resultat-/live-tabellene. Firestore fakturerer da kun endrede
+  // dokumenter etter første lesing.
+  const modus = (erMix() || erKval()) ? 'okt' : 'runde';
+
+  if (modus === 'okt' && kampLytterAvmeld &&
+      _kampLytterModus === 'okt' && _kampLytterTreningId === app.treningId) {
+    _kampLytterCallbacks = callbacks;
+    callbacks.onKampStatusReset?.();
+    _emitRundeKamper();
+    return kampLytterAvmeld;
+  }
+
+  _stoppKampLytter();
   callbacks.onKampStatusReset?.();
 
+  _kampLytterModus     = modus;
+  _kampLytterTreningId = app.treningId;
+  _kampLytterRunde     = app.runde;
+  _kampLytterCallbacks = callbacks;
+
+  const spørring = modus === 'okt'
+    ? query(collection(db, SAM.KAMPER), where('treningId', '==', app.treningId))
+    : query(
+        collection(db, SAM.KAMPER),
+        where('treningId', '==', app.treningId),
+        where('rundeNr',   '==', app.runde),
+      );
+
+  const gen = ++_kampLytterGen;
   kampLytterAvmeld = onSnapshot(
-    query(
-      collection(db, SAM.KAMPER),
-      where('treningId', '==', app.treningId),
-      where('rundeNr',   '==', app.runde),
-    ),
+    spørring,
     snap => {
-      callbacks.onKamper?.(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+      if (gen !== _kampLytterGen) return; // utdatert lytter
+      _sisteKampDocs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      if (!snap.metadata.fromCache) _kampDataBekreftet = true;
+      _emitRundeKamper();
     },
     feil => visFBFeil('Lyttefeil (kamper): ' + (feil?.message ?? feil))
   );
@@ -196,6 +287,9 @@ export function stoppOktOppstartsLytter() {
 export function stoppLyttere() {
   app.lyttere.forEach(l => { try { l(); } catch (_) {} });
   app.lyttere = [];
-  if (kampLytterAvmeld)   { try { kampLytterAvmeld(); }   catch (_) {} kampLytterAvmeld = null; }
-  if (spillerLytterAvmeld) { try { spillerLytterAvmeld(); } catch (_) {} spillerLytterAvmeld = null; }
+  _stoppKampLytter();
+  // Spiller-lytteren beholdes: den er klubb-bred (ikke økt-spesifikk) og
+  // leverer ny rating automatisk når økten avsluttes. Å stoppe og starte
+  // den på nytt ville lest ALLE spillerdokumentene på nytt på hver enhet.
+  // Den stoppes eksplisitt ved klubbytte (stoppSpillerLytter).
 }

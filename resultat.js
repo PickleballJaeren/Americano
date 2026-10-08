@@ -13,6 +13,25 @@ import { escHtml, visMelding } from './ui.js';
 import { lagInitialer } from './render-helpers.js';
 import { getKampStatusCache } from './baner.js';
 import { getErAdmin } from './admin.js';
+import { getAlleOktKamper, getRundeKamperFraLytter } from './lyttere.js';
+
+/**
+ * Henter kampene for økten (mix/kval) eller gjeldende runde fra den levende
+ * kamp-lytteren når den har ferske data — ellers via getDocs. Lytteren har
+ * allerede de samme dokumentene; en egen getDocs ville lest alle på nytt
+ * (per enhet, per runde).
+ */
+function _hentKamperForResultat(helOkt) {
+  const fraLytter = helOkt ? getAlleOktKamper() : getRundeKamperFraLytter();
+  if (fraLytter) return Promise.resolve({ docs: fraLytter, fraLytter: true });
+  const spørring = helOkt
+    ? query(collection(db, SAM.KAMPER), where('treningId', '==', app.treningId))
+    : query(collection(db, SAM.KAMPER), where('treningId', '==', app.treningId), where('rundeNr', '==', app.runde));
+  return getDocs(spørring).then(snap => ({
+    docs: snap.docs.map(d => ({ id: d.id, ...d.data() })),
+    fraLytter: false,
+  }));
+}
 
 // ── Avhengigheter injisert fra app.js via resultatInit() ─────────────────────
 let _naviger       = () => {};
@@ -99,9 +118,7 @@ export async function visRundeResultat() {
   let kamperFraDB = Object.values(getKampStatusCache());
   try {
     const kampSpørring = (db && app.treningId)
-      ? getDocs((erMix() || erKval())
-          ? query(collection(db, SAM.KAMPER), where('treningId', '==', app.treningId))
-          : query(collection(db, SAM.KAMPER), where('treningId', '==', app.treningId), where('rundeNr', '==', app.runde)))
+      ? _hentKamperForResultat(erMix() || erKval())
       : Promise.resolve(null);
 
     const skjermOppdatering = (db && app.treningId && getErAdmin())
@@ -110,8 +127,8 @@ export async function visRundeResultat() {
 
     // Kjør begge parallelt — tilskuere varsles mens admin laster kampdata
     const [snap] = await Promise.all([kampSpørring, skjermOppdatering]);
-    if (snap && !snap.empty) {
-      kamperFraDB = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    if (snap && snap.docs.length) {
+      kamperFraDB = snap.docs;
     }
     if (erKval() && app.kvalFase === 'sluttfase') {
       const startRunde = app.kvalSluttfaseStartRunde ?? null;
@@ -380,10 +397,7 @@ async function visMixLiveTabell() {
   innhold.innerHTML = '<div style="padding:20px;text-align:center;color:var(--muted2)">Laster…</div>';
 
   try {
-    const snap = await getDocs(
-      query(collection(db, SAM.KAMPER), where('treningId', '==', app.treningId))
-    );
-    let alleKamper = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    let alleKamper = (await _hentKamperForResultat(true)).docs;
 
     // Kval sluttfase: filtrer bort innledningskamper
     if (erKval() && app.kvalFase === 'sluttfase') {
@@ -549,12 +563,8 @@ async function visKonkurranseLiveTabell() {
     // Hent kamper for gjeldende runde
     let kamper = Object.values(getKampStatusCache());
     if (db && app.treningId) {
-      const snap = await getDocs(
-        query(collection(db, SAM.KAMPER),
-          where('treningId', '==', app.treningId),
-          where('rundeNr',   '==', app.runde))
-      );
-      if (!snap.empty) kamper = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      const { docs } = await _hentKamperForResultat(false);
+      if (docs.length) kamper = docs;
     }
 
     if (!app.baneOversikt?.length) {
@@ -648,10 +658,7 @@ async function visMixABLiveTabell() {
   innhold.innerHTML = '<div style="padding:20px;text-align:center;color:var(--muted2)">Laster…</div>';
 
   try {
-    const snap = await getDocs(
-      query(collection(db, SAM.KAMPER), where('treningId', '==', app.treningId))
-    );
-    const alleKamper = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    const alleKamper = (await _hentKamperForResultat(true)).docs;
 
     const gruppeAIds = new Set(app.mixAbGruppeA ?? []);
     const gruppeBIds = new Set(app.mixAbGruppeB ?? []);

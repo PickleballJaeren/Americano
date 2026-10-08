@@ -15,6 +15,56 @@ import {
   hentAlleTurneringer, beregnPuljetabell,
 } from './turnering.js';
 import { nullstillSesongCache, oppdaterGlobalLedertavle } from './ledertavle.js';
+import { tømHofCache } from './hall-of-fame.js';
+
+// ════════════════════════════════════════════════════════
+// CACHE — arkivet endres kun når en økt avsluttes/slettes.
+// Uten cache ble ALLE klubbens treninger lest på nytt ved hvert
+// besøk på Arkiv-fanen. Cachen nullstilles ved sletting her og fra
+// app.js når en økt avsluttes/avbrytes eller spillerdata endres.
+// «Oppdater»-knappen tvinger alltid fersk henting.
+// ════════════════════════════════════════════════════════
+const ARKIV_TTL_MS  = 2 * 60 * 1000;   // 2 min — listen
+const DETALJ_TTL_MS = 10 * 60 * 1000;  // 10 min — avsluttede økter endres ikke
+let _arkivCache   = null;   // { klubbId, tid, okter: [{id, data}], turneringer }
+let _arkivPågår   = null;   // { klubbId, promise }
+let _detaljCache  = {};     // treningId → { tid, t, resultater, kamper }
+
+/** Nullstiller arkiv-cachen (ny/slettet økt). */
+export function nullstillArkivCache() {
+  _arkivCache  = null;
+  _arkivPågår  = null;
+  _detaljCache = {};
+}
+
+async function _hentArkivData(klubbId, tving) {
+  if (!tving && _arkivCache && _arkivCache.klubbId === klubbId &&
+      Date.now() - _arkivCache.tid < ARKIV_TTL_MS) {
+    return _arkivCache;
+  }
+  if (_arkivPågår && _arkivPågår.klubbId === klubbId) return _arkivPågår.promise;
+
+  const promise = (async () => {
+    const [oktSnap, turneringer] = await Promise.all([
+      getDocs(query(collection(db, SAM.TRENINGER), where('klubbId', '==', klubbId), orderBy('opprettetDato', 'desc'))),
+      hentAlleTurneringerAvsluttet(),
+    ]);
+    const data = {
+      klubbId,
+      tid: Date.now(),
+      okter: oktSnap.docs.map(d => ({ id: d.id, data: d.data() })),
+      turneringer,
+    };
+    if (_arkivPågår?.promise === promise) _arkivCache = data;
+    return data;
+  })();
+  _arkivPågår = { klubbId, promise };
+  try {
+    return await promise;
+  } finally {
+    if (_arkivPågår?.promise === promise) _arkivPågår = null;
+  }
+}
 
 // ── Avhengigheter injisert fra app.js via arkivInit() ────────────────────────
 let _naviger   = () => {};
@@ -101,7 +151,7 @@ function _byggTurneringKortArkiv(item) {
   </div>`;
 }
 
-export async function lastArkiv() {
+export async function lastArkiv(tving = false) {
   if (!db) { visMelding('Firebase ikke tilkoblet.', 'feil'); return; }
 
   // Vis/skjul "Slett alle økter"-knappen basert på admin-status
@@ -115,20 +165,17 @@ export async function lastArkiv() {
 
   try {
     // Hent Americano-økter og avsluttede turneringer parallelt
-    const [oktSnap, turneringer] = await Promise.all([
-      getDocs(query(collection(db, SAM.TRENINGER), where('klubbId', '==', _getAktivKlubbId()), orderBy('opprettetDato', 'desc'))),
-      hentAlleTurneringerAvsluttet(),
-    ]);
+    const { okter: oktDocs, turneringer } = await _hentArkivData(_getAktivKlubbId(), tving === true);
 
     if (laster) laster.style.display = 'none';
 
     // Bygg felles liste med type-markering
-    const okter = oktSnap.docs.map((d, i) => ({
+    const okter = oktDocs.map((d, i) => ({
       type:  'okt',
       id:    d.id,
-      dato:  d.data().opprettetDato?.toDate?.() ?? new Date(0),
-      index: oktSnap.docs.length - i,
-      data:  d.data(),
+      dato:  d.data.opprettetDato?.toDate?.() ?? new Date(0),
+      index: oktDocs.length - i,
+      data:  d.data,
     }));
 
     const tListe = turneringer.map(t => ({
@@ -382,9 +429,16 @@ export async function apneTreningsdetalj(treningId) {
   _naviger('treningsdetalj');
 
   try {
-    const snap = await getDoc(doc(db, SAM.TRENINGER, treningId));
-    if (!snap.exists()) { visMelding('Økt ikke funnet.', 'feil'); _naviger('arkiv'); return; }
-    const t       = snap.data();
+    const cachetDetalj = _detaljCache[treningId];
+    const detaljFersk  = cachetDetalj && (Date.now() - cachetDetalj.tid < DETALJ_TTL_MS);
+    let t;
+    if (detaljFersk) {
+      t = cachetDetalj.t;
+    } else {
+      const snap = await getDoc(doc(db, SAM.TRENINGER, treningId));
+      if (!snap.exists()) { visMelding('Økt ikke funnet.', 'feil'); _naviger('arkiv'); return; }
+      t = snap.data();
+    }
     const dato    = t.opprettetDato?.toDate?.() ?? null;
     const erAktiv = t.status === 'aktiv';
     const erAuto  = t.autoAvsluttet === true;
@@ -410,17 +464,29 @@ export async function apneTreningsdetalj(treningId) {
     ]);
 
     // Hent sluttresultater og alle kamper parallelt
-    const [resSnap, kampSnap] = await Promise.all([
-      getDocs(query(collection(db, SAM.RESULTATER), where('treningId', '==', treningId))),
-      getDocs(query(collection(db, SAM.KAMPER),     where('treningId', '==', treningId))),
-    ]);
+    // (Avsluttede økter endres ikke — svaret caches en stund slik at det
+    //  ikke leses på nytt hver gang man åpner samme økt.)
+    let resDocs, kampDocs;
+    if (detaljFersk) {
+      ({ resultater: resDocs, kamper: kampDocs } = cachetDetalj);
+    } else {
+      const [resSnap, kampSnap] = await Promise.all([
+        getDocs(query(collection(db, SAM.RESULTATER), where('treningId', '==', treningId))),
+        getDocs(query(collection(db, SAM.KAMPER),     where('treningId', '==', treningId))),
+      ]);
+      resDocs  = resSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+      kampDocs = kampSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+      if (t.status === 'avsluttet') {
+        _detaljCache[treningId] = { tid: Date.now(), t, resultater: resDocs, kamper: kampDocs };
+      }
+    }
 
-    const resultater = resSnap.docs
-      .map(d => ({ id: d.id, ...d.data() }))
+    const resultater = resDocs
+      .map(r => ({ ...r }))
       .sort((a, b) => (a.sluttPlassering ?? 999) - (b.sluttPlassering ?? 999));
 
-    const alleKamper = kampSnap.docs
-      .map(d => ({ id: d.id, ...d.data() }))
+    const alleKamper = kampDocs
+      .map(k => ({ ...k }))
       .sort((a, b) => (a.rundeNr - b.rundeNr) || (a.baneNr ?? '').localeCompare(b.baneNr ?? '') || (a.kampNr - b.kampNr));
 
     // ── Sluttrangering og ratingendringer ────────────────
@@ -655,11 +721,13 @@ export async function utforSlettOkt() {
     }
     aktivTreningDetaljId = null;
 
+    nullstillArkivCache();
+    tømHofCache();
     nullstillSesongCache();
     oppdaterGlobalLedertavle();
     visMelding('Økt slettet.');
     _naviger('arkiv');
-    lastArkiv();
+    lastArkiv(); // deler pågående henting med navigeringen — ingen dobbel lesing
   } catch (e) {
     console.error('[slettOkt]', e);
     visFBFeil('Feil ved sletting av økt: ' + (e?.message ?? e));
@@ -743,11 +811,13 @@ export async function utforSlettAlleOkter() {
       app.treningId = null;
     }
 
+    nullstillArkivCache();
+    tømHofCache();
     nullstillSesongCache();
     oppdaterGlobalLedertavle();
     visMelding(`${treningIds.length} økt${treningIds.length === 1 ? '' : 'er'} slettet.`);
     _naviger('arkiv');
-    lastArkiv();
+    lastArkiv(); // deler pågående henting med navigeringen — ingen dobbel lesing
   } catch (e) {
     console.error('[slettAlleOkter]', e);
     visFBFeil('Feil ved sletting av alle økter: ' + (e?.message ?? e));

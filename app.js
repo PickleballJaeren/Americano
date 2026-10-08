@@ -31,6 +31,7 @@ import {
   startKampLytter as _startKampLytter,
   startOktOppstartsLytter as _startOktOppstartsLytter,
   stoppOktOppstartsLytter as _stoppOktOppstartsLytter,
+  harSpillerLytter, stoppSpillerLytter,
 } from './lyttere.js';
 import {
   setAktivKlubbId as _setSpillereKlubbId,
@@ -84,7 +85,7 @@ import {
 } from './utfordrer.js';
 import {
   arkivInit,
-  lastArkiv, apneTreningsdetaljFraDom, apneTreningsdetalj,
+  lastArkiv, nullstillArkivCache, apneTreningsdetaljFraDom, apneTreningsdetalj,
   visSlettOktModal, utforSlettOkt,
   visSlettAlleOkterModal, utforSlettAlleOkter,
 } from './arkiv.js';
@@ -147,6 +148,7 @@ function byttKlubb(klubbId) {
   // Stopp alle lyttere fra forrige klubb før vi bytter
   stoppUtfordrerLytter();
   stoppLyttere();
+  stoppSpillerLytter();
   _stoppOktOppstartsLytter();
 
   if (!klubbId || !KLUBBER[klubbId]) {
@@ -632,16 +634,45 @@ window.juster = function(type, delta) {
 // ════════════════════════════════════════════════════════
 // SPILLERLISTE — delegerer til lyttere.js
 // ════════════════════════════════════════════════════════
+// Signatur av spillerlisten (id, navn, rating). Spiller-lytteren kan fyre
+// av mange ganger uten at noe som påvirker statistikk/ledertavle er endret
+// (f.eks. ved restart av lytteren eller endringer i andre felt). Kostbare
+// oppdateringer (full historikk-/kamplesing) kjøres derfor kun når
+// signaturen faktisk endres.
+let _spillerSignatur = null;
+let _spillerSignaturKlubb = null;
+function _lagSpillerSignatur(spillere) {
+  return (spillere ?? [])
+    .map(s => `${s.id}|${s.navn ?? ''}|${s.rating ?? ''}`)
+    .sort()
+    .join(';');
+}
+function _erSkjermAktiv(id) {
+  return document.getElementById(`skjerm-${id}`)?.classList.contains('active') ?? false;
+}
+
 function lyttPaaSpillere() {
   _lyttPaaSpillere(aktivKlubbId, {
-    onSpillere: () => {
+    onSpillere: (spillere) => {
       visSpillere();
-      oppdaterGlobalLedertavle();
-      sjekkVentendeUtfordringer();
-      tømHofCache();
       oppdaterIdentitetsUI();
-      // Forhåndslast cache i bakgrunnen uten å åpne panelet
+      // Forhåndslast cache i bakgrunnen uten å åpne panelet (har egen TTL)
       lastSisteDeltakere();
+
+      const signatur  = _lagSpillerSignatur(spillere);
+      const nyKlubb   = _spillerSignaturKlubb !== aktivKlubbId;
+      const endret    = nyKlubb || signatur !== _spillerSignatur;
+      _spillerSignatur      = signatur;
+      _spillerSignaturKlubb = aktivKlubbId;
+      if (!endret) return;
+
+      // Rating/navn/spillere endret → statistikk-cache er utdatert
+      tømHofCache();
+      nullstillArkivCache();
+      sjekkVentendeUtfordringer();
+      // Ledertavlen tegnes bare når Spillere-skjermen faktisk vises —
+      // ellers tegnes den uansett ved navigering dit.
+      if (_erSkjermAktiv('spillere')) oppdaterGlobalLedertavle();
     },
   });
 }
@@ -675,9 +706,10 @@ function _lyttereCallbacks() {
       stoppLyttere();
       naviger('slutt');
       visHjemStatus();
-      // Restart spillere-lytteren så app.spillere oppdateres med ny rating
-      // fra Firestore etter økt-avslutning (uten dette må bruker refreshe appen).
-      lyttPaaSpillere();
+      // Spillere-lytteren leverer ny rating automatisk. Start den kun på
+      // nytt hvis den ikke kjører (unngår å lese alle spillere på nytt).
+      if (!harSpillerLytter()) lyttPaaSpillere();
+      nullstillArkivCache(); // ny økt i arkivet
       // Restart oppstartslytter så tilskuer automatisk kobles til neste økt
       _startVentPaaOkt();
     },
@@ -686,6 +718,7 @@ function _lyttereCallbacks() {
       app._oektAktiv = false;
       app.treningId  = null;
       stoppLyttere();
+      nullstillArkivCache();
       naviger('hjem');
       visHjemStatus();
       // Restart oppstartslytter så tilskuer automatisk kobles til neste økt

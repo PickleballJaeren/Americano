@@ -61,25 +61,57 @@ const MIN_KAMPER_RIVAL   = 5;    // Nemesis / Du dominerer
 const MIN_KAMPER_MAKKER  = 10;   // Drømmemakkerlaget
 const MIN_KAMPER_GOAT    = 8;    // GOAT-kvalifisering
 
-const CACHE_TTL = 10 * 60 * 1000; // 10 min
+// Historiske data (ferdige kamper, ratinghistorikk, treninger) endres kun
+// når en økt avsluttes. app.js tømmer cachen umiddelbart når spillernes
+// rating/navn endres (dvs. etter hver avsluttet økt), så en lang TTL gir
+// ingen synlig forsinkelse — men sparer tusenvis av Firestore-reads.
+const CACHE_TTL         = 30 * 60 * 1000; // 30 min — klubbdata
+const CACHE_TTL_SPILLER =  5 * 60 * 1000; //  5 min — data for én spiller
 
 // ════════════════════════════════════════════════════════
 // CACHE — unngår gjentatte Firestore-kall
 // ════════════════════════════════════════════════════════
-let _cache = {};
+let _cache    = {};
+let _pågår    = {};   // nøkkel → Promise (deduplisering av samtidige kall)
+let _generasjon = 0;  // økes ved tømming — hindrer at gamle svar caches
 
 function _cachet(nøkkel, verdi) {
   _cache[nøkkel] = { verdi, tid: Date.now() };
 }
 
-function _fraCacheEllerNull(nøkkel) {
+function _fraCacheEllerNull(nøkkel, ttl = CACHE_TTL) {
   const c = _cache[nøkkel];
   if (!c) return null;
-  if (Date.now() - c.tid > CACHE_TTL) { delete _cache[nøkkel]; return null; }
+  if (Date.now() - c.tid > ttl) { delete _cache[nøkkel]; return null; }
   return c.verdi;
 }
 
-export function tømHofCache() { _cache = {}; }
+/**
+ * Henter verdi fra cache, eller kjører `hent()` ÉN gang og cacher svaret.
+ * Samtidige kall med samme nøkkel deler samme Promise — slik at f.eks.
+ * Promise.all([_hentAlleKamper, _hentAlleKamperInklMix]) ikke leser
+ * hele kamp-samlingen to ganger parallelt.
+ */
+function _medCache(nøkkel, hent, ttl = CACHE_TTL) {
+  const cached = _fraCacheEllerNull(nøkkel, ttl);
+  if (cached !== null) return Promise.resolve(cached);
+  if (_pågår[nøkkel]) return _pågår[nøkkel];
+
+  const gen = _generasjon;
+  const p = (async () => {
+    try {
+      const verdi = await hent();
+      if (gen === _generasjon) _cachet(nøkkel, verdi);
+      return verdi;
+    } finally {
+      if (_pågår[nøkkel] === p) delete _pågår[nøkkel];
+    }
+  })();
+  _pågår[nøkkel] = p;
+  return p;
+}
+
+export function tømHofCache() { _cache = {}; _pågår = {}; _generasjon++; }
 
 // ════════════════════════════════════════════════════════
 // HJELPERE
@@ -93,101 +125,78 @@ function _nivåFor(rating) {
   return NIVA.ELITE;
 }
 
-/** Henter alle ferdigspilte kamper for klubben med caching. */
-async function _hentAlleKamper(klubbId) {
-  const nøkkel = `kamper_${klubbId}`;
-  const cached = _fraCacheEllerNull(nøkkel);
-  if (cached) return cached;
+/**
+ * Leser ALLE ferdige kamper for klubben ÉN gang og fyller begge cachene
+ * (konkurranse-kamper og kamper inkl. mix).
+ */
+function _hentKamperRå(klubbId) {
+  // Ingen spillere lastet ennå → ikke cache et tomt resultat
+  if (!_getSpillere().length) return Promise.resolve({ kamper: [], inklMix: [] });
+  return _medCache(`kamper_raa_${klubbId}`, async () => {
+    const spillerIds = new Set((_getSpillere()).map(s => s.id));
 
-  const spillerIds = new Set((_getSpillere()).map(s => s.id));
-  if (!spillerIds.size) return [];
+    const [gyldigeTreningIds, alleTreningIds, snap] = await Promise.all([
+      _hentGyldigeTreningIds(klubbId),
+      _hentAlleTreningIds(klubbId),
+      // Filtrert på klubbId i selve spørringen — leser kun denne klubbens kamper.
+      // Krever sammensatt indeks (klubbId ASC, ferdig ASC).
+      getDocs(query(
+        collection(db, SAM.KAMPER),
+        where('klubbId', '==', klubbId),
+        where('ferdig', '==', true)
+      )),
+    ]);
+    const alleDocs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    const gyldig = k =>
+      k.lag1Poeng != null && k.lag2Poeng != null &&
+      spillerIds.has(k.lag1_s1) && spillerIds.has(k.lag2_s1);
 
-  const gyldigeTreningIds = await _hentGyldigeTreningIds(klubbId);
-  const alleTreningIds    = await _hentAlleTreningIds(klubbId);
-
-  // Filtrert på klubbId i selve spørringen — leser kun denne klubbens kamper
-  // i stedet for HELE kamper-samlingen (alle klubber, all historikk).
-  // Krever kamp-dokumenter skrevet med klubbId (se trening.js/baner.js) samt
-  // en sammensatt indeks (klubbId ASC, ferdig ASC) — konsollen gir en
-  // direktelenke for å opprette den automatisk første gang spørringen kjøres.
-  // Eldre kamp-dokumenter uten klubbId (skrevet før denne fiksen) fanges ikke
-  // opp her — kjør migreringsscriptet for å etterfylle klubbId på dem.
-  const snap = await getDocs(query(
-    collection(db, SAM.KAMPER),
-    where('klubbId', '==', klubbId),
-    where('ferdig', '==', true)
-  ));
-  const alleDocs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-
-  // Cache alle kamper inkl. mix separat — gjenbrukes av visHallOfFame
-  // for oppmøte-beregning uten ekstra Firestore-kall.
-  const alleInklMix = alleDocs.filter(k =>
-    k.lag1Poeng != null && k.lag2Poeng != null &&
-    alleTreningIds.has(k.treningId) &&
-    spillerIds.has(k.lag1_s1) && spillerIds.has(k.lag2_s1)
-  );
-  _cachet(`kamper_inkl_mix_${klubbId}`, alleInklMix);
-
-  const kamper = alleDocs.filter(k =>
-    k.lag1Poeng != null && k.lag2Poeng != null &&
-    gyldigeTreningIds.has(k.treningId) &&
-    spillerIds.has(k.lag1_s1) && spillerIds.has(k.lag2_s1)
-  );
-
-  _cachet(nøkkel, kamper);
-  return kamper;
+    return {
+      inklMix: alleDocs.filter(k => gyldig(k) && alleTreningIds.has(k.treningId)),
+      kamper:  alleDocs.filter(k => gyldig(k) && gyldigeTreningIds.has(k.treningId)),
+    };
+  });
 }
 
-/** Returnerer alle kamper inkl. mix fra cache (fylles av _hentAlleKamper). */
+/** Henter alle ferdigspilte konkurransekamper (ekskl. mix) for klubben med caching. */
+async function _hentAlleKamper(klubbId) {
+  return (await _hentKamperRå(klubbId)).kamper;
+}
+
+/** Returnerer alle kamper inkl. mix (samme Firestore-lesing som _hentAlleKamper). */
 async function _hentAlleKamperInklMix(klubbId) {
-  const nøkkel = `kamper_inkl_mix_${klubbId}`;
-  const cached = _fraCacheEllerNull(nøkkel);
-  if (cached) return cached;
-  // Fallback: kjør _hentAlleKamper som fyller cachen
-  await _hentAlleKamper(klubbId);
-  return _fraCacheEllerNull(nøkkel) ?? [];
+  return (await _hentKamperRå(klubbId)).inklMix;
 }
 
 /** Henter ratinghistorikk for én spiller. */
-async function _hentHistorikk(spillerId) {
-  const nøkkel = `historikk_${spillerId}`;
-  const cached = _fraCacheEllerNull(nøkkel);
-  if (cached) return cached;
-
-  const snap = await getDocs(query(
-    collection(db, SAM.HISTORIKK),
-    where('spillerId', '==', spillerId)
-  ));
-  const historikk = snap.docs
-    .map(d => ({ id: d.id, ...d.data() }))
-    .sort((a, b) => (a.dato?.toMillis?.() ?? 0) - (b.dato?.toMillis?.() ?? 0));
-
-  _cachet(nøkkel, historikk);
-  return historikk;
+function _hentHistorikk(spillerId) {
+  return _medCache(`historikk_${spillerId}`, async () => {
+    const snap = await getDocs(query(
+      collection(db, SAM.HISTORIKK),
+      where('spillerId', '==', spillerId)
+    ));
+    return snap.docs
+      .map(d => ({ id: d.id, ...d.data() }))
+      .sort((a, b) => (a.dato?.toMillis?.() ?? 0) - (b.dato?.toMillis?.() ?? 0));
+  }, CACHE_TTL_SPILLER);
 }
 
-/** Henter alle kamper for én spiller. */
 /**
  * Henter ALLE kamper for én spiller (inkl. mix).
  * Brukes av kamp-merker — aktivitet teller uavhengig av modus.
  */
-async function _hentAlleKamperForSpiller(spillerId) {
-  const nøkkel = `spillerkamper_alle_${spillerId}`;
-  const cached = _fraCacheEllerNull(nøkkel);
-  if (cached) return cached;
-
-  const [s1, s2, s3, s4] = await Promise.all([
-    getDocs(query(collection(db, SAM.KAMPER), where('lag1_s1', '==', spillerId), where('ferdig', '==', true))),
-    getDocs(query(collection(db, SAM.KAMPER), where('lag1_s2', '==', spillerId), where('ferdig', '==', true))),
-    getDocs(query(collection(db, SAM.KAMPER), where('lag2_s1', '==', spillerId), where('ferdig', '==', true))),
-    getDocs(query(collection(db, SAM.KAMPER), where('lag2_s2', '==', spillerId), where('ferdig', '==', true))),
-  ]);
-  const sett = new Map();
-  for (const snap of [s1, s2, s3, s4]) snap.docs.forEach(d => sett.set(d.id, { id: d.id, ...d.data() }));
-  const kamper = [...sett.values()];
-
-  _cachet(nøkkel, kamper);
-  return kamper;
+function _hentAlleKamperForSpiller(spillerId) {
+  return _medCache(`spillerkamper_alle_${spillerId}`, async () => {
+    const [s1, s2, s3, s4] = await Promise.all([
+      getDocs(query(collection(db, SAM.KAMPER), where('lag1_s1', '==', spillerId), where('ferdig', '==', true))),
+      getDocs(query(collection(db, SAM.KAMPER), where('lag1_s2', '==', spillerId), where('ferdig', '==', true))),
+      getDocs(query(collection(db, SAM.KAMPER), where('lag2_s1', '==', spillerId), where('ferdig', '==', true))),
+      getDocs(query(collection(db, SAM.KAMPER), where('lag2_s2', '==', spillerId), where('ferdig', '==', true))),
+    ]);
+    const sett = new Map();
+    for (const snap of [s1, s2, s3, s4]) snap.docs.forEach(d => sett.set(d.id, { id: d.id, ...d.data() }));
+    return [...sett.values()];
+  }, CACHE_TTL_SPILLER);
 }
 
 /**
@@ -195,55 +204,90 @@ async function _hentAlleKamperForSpiller(spillerId) {
  * Brukes av rival-seksjonen — mix-kamper er sosiale og skal ikke påvirke
  * Nemesis, Rival eller «Du dominerer».
  */
-async function _hentKonkurranseKamperForSpiller(spillerId, klubbId) {
-  const nøkkel = `spillerkamper_konkurranse_${spillerId}`;
-  const cached = _fraCacheEllerNull(nøkkel);
-  if (cached) return cached;
-
-  // Hent gyldige trenings-IDer for klubben (ekskluderer mix)
-  const gyldigeTreningIds = await _hentGyldigeTreningIds(klubbId);
-
-  const alleKamper = await _hentAlleKamperForSpiller(spillerId);
-  const kamper = alleKamper.filter(k => gyldigeTreningIds.has(k.treningId));
-
-  _cachet(nøkkel, kamper);
-  return kamper;
+function _hentKonkurranseKamperForSpiller(spillerId, klubbId) {
+  return _medCache(`spillerkamper_konkurranse_${spillerId}_${klubbId}`, async () => {
+    const [gyldigeTreningIds, alleKamper] = await Promise.all([
+      _hentGyldigeTreningIds(klubbId),
+      _hentAlleKamperForSpiller(spillerId),
+    ]);
+    return alleKamper.filter(k => gyldigeTreningIds.has(k.treningId));
+  }, CACHE_TTL_SPILLER);
 }
 
-/** Intern hjelper — henter og cacher gyldige trenings-IDer (ekskl. mix) for én klubb. */
+/**
+ * Leser klubbens treninger ÉN gang og utleder både gyldige (ekskl. mix)
+ * og alle trenings-IDer. Tidligere ble samme spørring kjørt to ganger.
+ */
+function _hentTreningIdSett(klubbId) {
+  return _medCache(`treningids_${klubbId}`, async () => {
+    const snap = await getDocs(query(
+      collection(db, SAM.TRENINGER),
+      where('klubbId', '==', klubbId)
+    ));
+    const alle = new Set(), gyldige = new Set(), datoer = {};
+    snap.docs.forEach(d => {
+      const t = d.data();
+      alle.add(d.id);
+      if (!['mix', 'mix-ab'].includes(t.spillModus)) gyldige.add(d.id);
+      datoer[d.id] = (t.avsluttetDato ?? t.opprettetDato)?.toMillis?.() ?? 0;
+    });
+    return { alle, gyldige, datoer };
+  });
+}
+
+/** Intern hjelper — gyldige trenings-IDer (ekskl. mix) for én klubb. */
 async function _hentGyldigeTreningIds(klubbId) {
   if (!klubbId) return new Set();
-  const nøkkel = `gyldige_treningids_${klubbId}`;
-  const cached = _fraCacheEllerNull(nøkkel);
-  if (cached) return cached;
-
-  const snap = await getDocs(query(
-    collection(db, SAM.TRENINGER),
-    where('klubbId', '==', klubbId)
-  ));
-  const ids = new Set(
-    snap.docs
-      .filter(d => !['mix', 'mix-ab'].includes(d.data().spillModus))
-      .map(d => d.id)
-  );
-  _cachet(nøkkel, ids);
-  return ids;
+  return (await _hentTreningIdSett(klubbId)).gyldige;
 }
 
-/** Henter og cacher ALLE trenings-IDer inkl. mix og mix-ab for én klubb. */
+/** ALLE trenings-IDer inkl. mix og mix-ab for én klubb. */
 async function _hentAlleTreningIds(klubbId) {
   if (!klubbId) return new Set();
-  const nøkkel = `alle_treningids_${klubbId}`;
-  const cached = _fraCacheEllerNull(nøkkel);
-  if (cached) return cached;
+  return (await _hentTreningIdSett(klubbId)).alle;
+}
 
-  const snap = await getDocs(query(
-    collection(db, SAM.TRENINGER),
-    where('klubbId', '==', klubbId)
-  ));
-  const ids = new Set(snap.docs.map(d => d.id));
-  _cachet(nøkkel, ids);
-  return ids;
+// ── Eksporterte, cachede hjelpere — deles med ledertavle.js, profil.js
+//    og global-profil.js slik at samme data ikke hentes flere ganger. ──
+
+/**
+ * Ratinghistorikk med klubbId for hele klubben, gruppert per spillerId
+ * (cachet, samme Firestore-lesing som Hall of Fame bruker).
+ */
+export function hentKlubbHistorikkCachet(klubbId) {
+  return _hentKlubbHistorikkRå(klubbId);
+}
+/**
+ * Konkurransekamper for klubben dersom Hall of Fame allerede har dem i
+ * cache (eller henter dem akkurat nå). Returnerer null ellers — da gjør
+ * kalleren heller en smalere spørring selv.
+ */
+export function hentKlubbKamperHvisCachet(klubbId) {
+  const nøkkel = `kamper_raa_${klubbId}`;
+  const c = _fraCacheEllerNull(nøkkel);
+  if (c !== null) return Promise.resolve(c.kamper);
+  if (_pågår[nøkkel]) return _pågår[nøkkel].then(r => r.kamper);
+  return null;
+}
+/** Ratinghistorikk for én spiller, sortert stigende på dato (cachet). */
+export function hentHistorikkForSpillerCachet(spillerId) {
+  return _hentHistorikk(spillerId);
+}
+/** Gyldige (ikke-mix) trenings-IDer for klubben (cachet). */
+export function hentGyldigeTreningIdsCachet(klubbId) {
+  return _hentGyldigeTreningIds(klubbId);
+}
+/**
+ * treningId → dato (avsluttetDato ?? opprettetDato, ms) for klubbens
+ * treninger. Samme spørring som trenings-ID-ene over — ingen ekstra lesing.
+ */
+export async function hentTreningDatoerCachet(klubbId) {
+  if (!klubbId) return {};
+  return (await _hentTreningIdSett(klubbId)).datoer;
+}
+/** Alle ferdige kamper én spiller har deltatt i, inkl. mix (cachet). */
+export function hentAlleKamperForSpillerCachet(spillerId) {
+  return _hentAlleKamperForSpiller(spillerId);
 }
 
 // ════════════════════════════════════════════════════════
@@ -374,10 +418,9 @@ export async function visHallOfFame() {
  * Faller tilbake til _hentHistorikk() per spiller for eldre historikk-
  * dokumenter som mangler klubbId (skrevet før denne fiksen).
  */
-async function _hentHistorikkForAlle(spillere, klubbId) {
-  const nøkkel = `historikk_alle_${klubbId}`;
-  const cached = _fraCacheEllerNull(nøkkel);
-  if (!cached) {
+/** Rå klubb-historikk (kun dokumenter med klubbId), gruppert per spiller. */
+function _hentKlubbHistorikkRå(klubbId) {
+  return _medCache(`historikk_alle_${klubbId}`, async () => {
     const map = {};
     if (klubbId && db) {
       try {
@@ -397,15 +440,20 @@ async function _hentHistorikkForAlle(spillere, klubbId) {
         console.warn('[HoF] Kunne ikke hente samlet historikk:', e?.message ?? e);
       }
     }
-    _cachet(nøkkel, map);
-  }
-  const samlet = _fraCacheEllerNull(nøkkel) ?? {};
+    return map;
+  });
+}
+
+async function _hentHistorikkForAlle(spillere, klubbId) {
+  const samlet = await _hentKlubbHistorikkRå(klubbId);
 
   // Fallback per spiller for de som ikke har noen treff i den klubb-filtrerte
   // spørringen — dekker eldre historikk-dokumenter skrevet uten klubbId.
+  // Resultatet (også tomt) caches med klubb-TTL, så det ikke gjentas.
   const resultat = {};
   await Promise.all(spillere.map(async s => {
-    resultat[s.id] = samlet[s.id]?.length ? samlet[s.id] : await _hentHistorikk(s.id);
+    if (samlet[s.id]?.length) { resultat[s.id] = samlet[s.id]; return; }
+    resultat[s.id] = await _medCache(`historikk_fallback_${s.id}`, () => _hentHistorikk(s.id));
   }));
   return resultat;
 }
@@ -1171,25 +1219,22 @@ export async function hentGoatPeriode(klubbId) {
  * begge felt fra det SAMME dokumentet ('klubber/{klubbId}') — delt cache
  * her unngår at hver av dem gjør sitt eget getDoc-kall.
  */
-async function _hentKlubbDokument(klubbId) {
-  const nøkkel = `klubbdok_${klubbId}`;
-  const cached = _fraCacheEllerNull(nøkkel);
-  if (cached) return cached;
-
-  let data = {};
-  try {
-    const snap = await getDoc(doc(db, 'klubber', klubbId));
-    data = snap.data() ?? {};
-  } catch (e) {
-    console.warn('[HoF] Kunne ikke hente klubb-dokument:', e?.message ?? e);
-  }
-  _cachet(nøkkel, data);
-  return data;
+function _hentKlubbDokument(klubbId) {
+  return _medCache(`klubbdok_${klubbId}`, async () => {
+    try {
+      const snap = await getDoc(doc(db, 'klubber', klubbId));
+      return snap.data() ?? {};
+    } catch (e) {
+      console.warn('[HoF] Kunne ikke hente klubb-dokument:', e?.message ?? e);
+      return {};
+    }
+  });
 }
 
 /** Nullstiller klubb-dokument-cachen — kall etter enhver skriving til dokumentet. */
 function _tømKlubbDokumentCache(klubbId) {
   delete _cache[`klubbdok_${klubbId}`];
+  delete _pågår[`klubbdok_${klubbId}`];
 }
 
 async function _hentGoatKonfig(klubbId) {
@@ -1249,37 +1294,33 @@ function _fraDatoInput(s) {
  * lagres fortløpende gjennom økten — godt nok presisjonsnivå for å avgjøre
  * hvilket halvår en kamp hører til.
  */
-async function _hentTreningDatoMap(klubbId, kamper) {
-  const nøkkel = `treningdato_${klubbId}`;
-  const cached = _fraCacheEllerNull(nøkkel);
-  if (cached) return cached;
-
-  const map = {};
-  kamper.forEach(k => {
-    if (!k.treningId) return;
-    const ms = k.dato?.toMillis?.() ?? 0;
-    if (ms > 0 && (!map[k.treningId] || ms < map[k.treningId])) map[k.treningId] = ms;
-  });
-
-  // Kun treninger der INGEN av kampene hadde en brukbar dato trenger getDoc-oppslag.
-  const manglerDato = new Set(
-    kamper
-      .map(k => k.treningId)
-      .filter(id => id && !(id in map))
-  );
-
-  if (manglerDato.size) {
-    const snaps = await Promise.all([...manglerDato].map(id => getDoc(doc(db, SAM.TRENINGER, id))));
-    snaps.forEach(snap => {
-      if (snap.exists()) {
-        const d = snap.data();
-        map[snap.id] = (d.avsluttetDato ?? d.opprettetDato)?.toMillis?.() ?? 0;
-      }
+function _hentTreningDatoMap(klubbId, kamper) {
+  return _medCache(`treningdato_${klubbId}`, async () => {
+    const map = {};
+    kamper.forEach(k => {
+      if (!k.treningId) return;
+      const ms = k.dato?.toMillis?.() ?? 0;
+      if (ms > 0 && (!map[k.treningId] || ms < map[k.treningId])) map[k.treningId] = ms;
     });
-  }
 
-  _cachet(nøkkel, map);
-  return map;
+    // Kun treninger der INGEN av kampene hadde en brukbar dato trenger getDoc-oppslag.
+    const manglerDato = new Set(
+      kamper
+        .map(k => k.treningId)
+        .filter(id => id && !(id in map))
+    );
+
+    if (manglerDato.size) {
+      const snaps = await Promise.all([...manglerDato].map(id => getDoc(doc(db, SAM.TRENINGER, id))));
+      snaps.forEach(snap => {
+        if (snap.exists()) {
+          const d = snap.data();
+          map[snap.id] = (d.avsluttetDato ?? d.opprettetDato)?.toMillis?.() ?? 0;
+        }
+      });
+    }
+    return map;
+  });
 }
 
 /**

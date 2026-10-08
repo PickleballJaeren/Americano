@@ -15,7 +15,11 @@ import {
 import { visMelding, visFBFeil, escHtml } from './ui.js';
 import { lagInitialer } from './render-helpers.js';
 import { beregnKampStatistikk } from './global-profil.js';
-import { hentGoatPeriode } from './hall-of-fame.js';
+import {
+  hentGoatPeriode, tømHofCache, visHallOfFame,
+  hentKlubbHistorikkCachet, hentGyldigeTreningIdsCachet,
+  hentAlleKamperForSpillerCachet, hentKlubbKamperHvisCachet,
+} from './hall-of-fame.js';
 
 // ── Avhengigheter injisert fra app.js ────────────────────
 let _krevAdmin        = () => {};
@@ -53,6 +57,10 @@ export async function oppdaterGlobalLedertavle(tvingOppdatering = false) {
       console.warn('[oppdaterGlobalLedertavle] Kunne ikke hente spillere:', e?.message ?? e);
     }
     _sesongCache = null;
+    // Manuell oppdatering skal gi ferske data overalt på skjermen —
+    // nullstill delt historikk-/kamp-cache og tegn Hall of Fame på nytt.
+    tømHofCache();
+    visHallOfFame();
     if (laster) laster.style.display = 'none';
   }
 
@@ -72,22 +80,20 @@ export async function oppdaterGlobalLedertavle(tvingOppdatering = false) {
         if (aktivKlubbId) {
           const { fra } = await hentGoatPeriode(aktivKlubbId);
           const fraMs   = fra.getTime();
-          const histSnap = await getDocs(query(
-            collection(db, SAM.HISTORIKK),
-            where('klubbId', '==', aktivKlubbId)
-          ));
+          // Delt, cachet historikk (samme lesing som Hall of Fame) —
+          // tidligere ble HELE historikk-samlingen lest på nytt ved hvert kall.
+          const histMap = await hentKlubbHistorikkCachet(aktivKlubbId);
           // For hver spiller: finn tidligste historikk-rad i perioden
           // og beregn delta = nåværende rating − rating ved periodestart
           const tidligst = {};
-          histSnap.docs.forEach(d => {
-            const h = d.data();
+          Object.values(histMap).forEach(liste => liste.forEach(h => {
             if (!h.spillerId || !h.dato) return;
             const ms = h.dato.toMillis?.() ?? 0;
             if (ms < fraMs) return;
             if (!tidligst[h.spillerId] || ms < tidligst[h.spillerId].ms) {
               tidligst[h.spillerId] = { ms, ratingFør: (h.ratingEtter ?? STARTRATING) - (h.endring ?? 0) };
             }
-          });
+          }));
           spillere.forEach(s => {
             if (tidligst[s.id]) {
               sesongDeltaMap[s.id] = (s.rating ?? STARTRATING) - tidligst[s.id].ratingFør;
@@ -195,19 +201,15 @@ async function beregnSesongsKaaring(spillereListe) {
     // men har treningId. Filtrer kamper via treningId for å sikre riktig klubb.
     // Kun treninger med spillModus !== 'mix' tas med — Mix-kamper gir ikke
     // ratingpoeng og skal ikke påvirke Formspiller/Beste partner.
+    // (Delt cache med Hall of Fame — samme spørring, samme filter.)
     let gyldigeTreningIds = null;
     if (aktivKlubbId) {
-      const treningSnap = await getDocs(query(
-        collection(db, SAM.TRENINGER),
-        where('klubbId', '==', aktivKlubbId)
-      ));
-      gyldigeTreningIds = new Set(
-        treningSnap.docs
-          .filter(d => (d.data().spillModus ?? 'konkurranse') !== 'mix'
-                    && (d.data().spillModus ?? 'konkurranse') !== 'mix-ab')
-          .map(d => d.id)
-      );
+      gyldigeTreningIds = await hentGyldigeTreningIdsCachet(aktivKlubbId);
     }
+
+    // Har Hall of Fame allerede lest (eller leser akkurat nå) alle klubbens
+    // kamper, gjenbrukes de — da trengs ingen egen kamp-spørring her.
+    const hofKamper = aktivKlubbId ? hentKlubbKamperHvisCachet(aktivKlubbId) : null;
 
     // Filtrert på klubbId + dato i selve spørringen — leser kun denne klubbens
     // kamper for inneværende sesong i stedet for å hente HELE kamper-samlingen
@@ -217,8 +219,10 @@ async function beregnSesongsKaaring(spillereListe) {
     // konsollen gir en direktelenke for å opprette den automatisk.
     // Fallback uten dato-filter (men fortsatt klubbId-filtrert) om indeksen
     // for det sammensatte filteret ikke finnes ennå.
-    let snap;
-    try {
+    let kampDocs;
+    if (hofKamper) {
+      kampDocs = await hofKamper;
+    } else try {
       const spørring = (aktivKlubbId && periodeMs > 0)
         ? query(
             collection(db, SAM.KAMPER),
@@ -229,21 +233,22 @@ async function beregnSesongsKaaring(spillereListe) {
         : aktivKlubbId
           ? query(collection(db, SAM.KAMPER), where('klubbId', '==', aktivKlubbId), where('ferdig', '==', true))
           : query(collection(db, SAM.KAMPER), where('ferdig', '==', true));
-      snap = await getDocs(spørring);
+      const snap = await getDocs(spørring);
+      kampDocs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
     } catch (e) {
       console.warn('[Sesongkåring] Klubbfiltrert spørring feilet, faller tilbake til bredere filter:', e?.message ?? e);
-      snap = await getDocs(
+      const snap = await getDocs(
         aktivKlubbId
           ? query(collection(db, SAM.KAMPER), where('klubbId', '==', aktivKlubbId), where('ferdig', '==', true))
           : query(collection(db, SAM.KAMPER), where('ferdig', '==', true))
       );
+      kampDocs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
     }
 
     // Eldre kamp-dokumenter uten klubbId (skrevet før denne fiksen) fanges
     // ikke opp av spørringen over — kjør migreringsscriptet (migrer-klubbid.js)
     // for å etterfylle klubbId på dem, ellers mangler de i sesongkåringen.
-    const alleKamper = snap.docs
-      .map(d => ({ id: d.id, ...d.data() }))
+    const alleKamper = kampDocs
       .filter(k =>
         k.lag1Poeng != null && k.lag2Poeng != null &&
         // Filtrer på GOAT-perioden — kun kamper i inneværende sesong
@@ -438,15 +443,11 @@ async function kjorSammenligning() {
   if (resultat) resultat.style.display = 'none';
 
   try {
-    const [a1, a2, a3, a4] = await Promise.all([
-      getDocs(query(collection(db, SAM.KAMPER), where('lag1_s1', '==', s1Id), where('ferdig', '==', true))),
-      getDocs(query(collection(db, SAM.KAMPER), where('lag1_s2', '==', s1Id), where('ferdig', '==', true))),
-      getDocs(query(collection(db, SAM.KAMPER), where('lag2_s1', '==', s1Id), where('ferdig', '==', true))),
-      getDocs(query(collection(db, SAM.KAMPER), where('lag2_s2', '==', s1Id), where('ferdig', '==', true))),
+    // Delt, cachet henting (samme kilde som spillerprofil og merker)
+    const [alleKamperS1, alleKamperS2] = await Promise.all([
+      hentAlleKamperForSpillerCachet(s1Id),
+      hentAlleKamperForSpillerCachet(s2Id),
     ]);
-    const sett = new Map();
-    for (const snap of [a1, a2, a3, a4]) snap.docs.forEach(d => sett.set(d.id, { id: d.id, ...d.data() }));
-    const alleKamperS1 = [...sett.values()];
 
     const fellesKamper = alleKamperS1.filter(k => {
       const ids = [k.lag1_s1, k.lag1_s2, k.lag2_s1, k.lag2_s2];
@@ -455,15 +456,6 @@ async function kjorSammenligning() {
 
     const stat1 = beregnKampStatistikk(s1Id, alleKamperS1);
 
-    const [b1, b2, b3, b4] = await Promise.all([
-      getDocs(query(collection(db, SAM.KAMPER), where('lag1_s1', '==', s2Id), where('ferdig', '==', true))),
-      getDocs(query(collection(db, SAM.KAMPER), where('lag1_s2', '==', s2Id), where('ferdig', '==', true))),
-      getDocs(query(collection(db, SAM.KAMPER), where('lag2_s1', '==', s2Id), where('ferdig', '==', true))),
-      getDocs(query(collection(db, SAM.KAMPER), where('lag2_s2', '==', s2Id), where('ferdig', '==', true))),
-    ]);
-    const sett2 = new Map();
-    for (const snap of [b1, b2, b3, b4]) snap.docs.forEach(d => sett2.set(d.id, { id: d.id, ...d.data() }));
-    const alleKamperS2 = [...sett2.values()];
     const stat2 = beregnKampStatistikk(s2Id, alleKamperS2);
 
     let sammenLag = 0, sammenSeire = 0, motHverandre = 0, s1VantMot = 0;
@@ -653,6 +645,7 @@ export async function utforNullstill() {
       ...(nullstillSingel ? { singelRating: null } : {}),
     }));
     _sesongCache = null;
+    tømHofCache(); // historikk er slettet — delt cache er utdatert
     visMelding(nullstillSingel ? 'Dobbel- og singelrating nullstilt!' : 'Dobbel-rating og historikk nullstilt!');
     oppdaterGlobalLedertavle();
   } catch (e) {

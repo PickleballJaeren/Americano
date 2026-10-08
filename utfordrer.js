@@ -66,6 +66,19 @@ function _beregnUtfordringRating(ratingA, ratingB, vantA) {
   return Math.round(K * (faktisk - forventet));
 }
 
+/**
+ * Spillerdata fra den levende spiller-lytteren (app.spillere) når spilleren
+ * finnes der — ellers ett getDoc-kall. Brukes kun til visning/validering;
+ * rating-oppdateringer ved ferdig serie leser alltid ferskt fra Firestore.
+ */
+async function _hentSpiller(spillerId) {
+  if (!spillerId) return null;
+  const lokal = _getSpillere().find(s => s.id === spillerId);
+  if (lokal) return { ...lokal };
+  const snap = await getDoc(doc(db, SAM.SPILLERE, spillerId));
+  return snap.exists() ? { id: snap.id, ...snap.data() } : null;
+}
+
 async function _hentUtfordringerForSpiller(spillerId, klubbId) {
   if (!db || !spillerId || !klubbId) return [];
   try {
@@ -105,8 +118,6 @@ async function _kanUtfordre(utfordrerSpiller, motstanderSpiller, klubbId) {
   if (diff > UTF_RATING_VINDU && !erSpillerenOverMeg) {
     return { ok: false, grunn: `Ratingforskjellen er ${diff} poeng — maks er ${UTF_RATING_VINDU}. Du kan alltid utfordre spilleren rett over deg.` };
   }
-
-  const utfordringer = await _hentUtfordringerForSpiller(utfordrerSpiller.id, klubbId);
 
   return { ok: true, grunn: null };
 }
@@ -199,15 +210,32 @@ window.nullstillUtfordringBadge = nullstillUtfordringBadge;
 // SANNTIDSLYTTER
 // ════════════════════════════════════════════════════════
 let _utfordringLytterAvmeld = null;
+let _utfordringLytterKlubb  = null;
+// Siste mottatte utfordringer fra lytteren (hele klubben). Skjermen tegnes
+// direkte fra disse i stedet for å kjøre fire nye getDocs-spørringer mot
+// samme samling ved hver endring.
+let _utfordringDocs = null;
+
+/** Utfordringer fra den aktive lytteren for klubben, eller null. */
+function _utfordringerFraLytter(klubbId) {
+  if (!_utfordringLytterAvmeld || _utfordringLytterKlubb !== klubbId) return null;
+  return _utfordringDocs;
+}
 
 export function startUtfordrerLytter() {
   const klubbId = _getAktivKlubbId();
   if (!db || !klubbId) return;
-  if (_utfordringLytterAvmeld) { try { _utfordringLytterAvmeld(); } catch (_) {} }
+  // Lytteren kjører allerede for denne klubben — ikke start på nytt
+  // (en ny lytter ville lest alle klubbens utfordringer på nytt).
+  if (_utfordringLytterAvmeld && _utfordringLytterKlubb === klubbId) return;
+  stoppUtfordrerLytter();
 
+  _utfordringLytterKlubb = klubbId;
   _utfordringLytterAvmeld = onSnapshot(
     query(collection(db, SAM.UTFORDRINGER), where('klubbId', '==', klubbId)),
-    async () => {
+    async (snap) => {
+      if (_utfordringLytterKlubb !== klubbId) return;
+      _utfordringDocs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
       const spillere = [..._getSpillere()];
       await Promise.all([
         _lastAktiveUtfordringer(klubbId, spillere),
@@ -223,6 +251,8 @@ export function stoppUtfordrerLytter() {
     try { _utfordringLytterAvmeld(); } catch (_) {}
     _utfordringLytterAvmeld = null;
   }
+  _utfordringLytterKlubb = null;
+  _utfordringDocs        = null;
 }
 
 // ════════════════════════════════════════════════════════
@@ -241,8 +271,10 @@ window.toggleSingelRanking = function() {
 export async function visUtfordrerSkjerm() {
   const klubbId = _getAktivKlubbId();
 
+  // Spiller-lytteren holder app.spillere oppdatert i sanntid — hent kun
+  // fra Firestore hvis listen ikke er lastet ennå.
   let spillere = [..._getSpillere()];
-  if (db && klubbId) {
+  if (!spillere.length && db && klubbId) {
     try {
       const snap = await getDocs(query(collection(db, SAM.SPILLERE), where('klubbId', '==', klubbId)));
       if (!snap.empty) spillere = snap.docs.map(d => ({ id: d.id, ...d.data() }));
@@ -263,6 +295,9 @@ export async function visUtfordrerSkjerm() {
 
   _oppdaterMotstanderVelger(spillere, _getAktivSpillerId());
   _visSingelRanking(spillere);
+  // Lytteren er aktiv, men har ikke levert data ennå → den tegner listene
+  // selv når første snapshot kommer. Ingen grunn til å hente dem to ganger.
+  if (_utfordringLytterAvmeld && _utfordringLytterKlubb === klubbId && !_utfordringDocs) return;
   await Promise.all([
     _lastAktiveUtfordringer(klubbId, spillere),
     _lastSisteResultater(klubbId, spillere),
@@ -298,13 +333,8 @@ window.sendUtfordringFraSkjerm = async function() {
   if (!klubbId || !db) return;
 
   try {
-    const [utfSnap, motSnap] = await Promise.all([
-      getDoc(doc(db, SAM.SPILLERE, megId)),
-      getDoc(doc(db, SAM.SPILLERE, motId)),
-    ]);
-    if (!utfSnap.exists() || !motSnap.exists()) { visMelding('Fant ikke spillerdata.', 'feil'); return; }
-    const utfSpiller = { id: utfSnap.id, ...utfSnap.data() };
-    const motSpiller = { id: motSnap.id, ...motSnap.data() };
+    const [utfSpiller, motSpiller] = await Promise.all([_hentSpiller(megId), _hentSpiller(motId)]);
+    if (!utfSpiller || !motSpiller) { visMelding('Fant ikke spillerdata.', 'feil'); return; }
 
     const { ok, grunn } = await _kanUtfordre(utfSpiller, motSpiller, klubbId);
     if (!ok) { visMelding(grunn, 'advarsel'); return; }
@@ -323,14 +353,23 @@ async function _lastAktiveUtfordringer(klubbId, spillere) {
   if (!db || !klubbId) return;
 
   try {
-    const [ventSnap, aksSnap] = await Promise.all([
-      getDocs(query(collection(db, SAM.UTFORDRINGER), where('klubbId', '==', klubbId), where('status', '==', UTF_STATUS.VENTER))),
-      getDocs(query(collection(db, SAM.UTFORDRINGER), where('klubbId', '==', klubbId), where('status', '==', UTF_STATUS.AKSEPTERT))),
-    ]);
+    let vente, akseptert;
+    const fraLytter = _utfordringerFraLytter(klubbId);
+    if (fraLytter) {
+      vente     = fraLytter.filter(u => u.status === UTF_STATUS.VENTER);
+      akseptert = fraLytter.filter(u => u.status === UTF_STATUS.AKSEPTERT);
+    } else {
+      const [ventSnap, aksSnap] = await Promise.all([
+        getDocs(query(collection(db, SAM.UTFORDRINGER), where('klubbId', '==', klubbId), where('status', '==', UTF_STATUS.VENTER))),
+        getDocs(query(collection(db, SAM.UTFORDRINGER), where('klubbId', '==', klubbId), where('status', '==', UTF_STATUS.AKSEPTERT))),
+      ]);
+      vente     = ventSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+      akseptert = aksSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+    }
 
     const alle = [
-      ...ventSnap.docs.map(d => ({ id: d.id, ...d.data() })),
-      ...aksSnap.docs.map(d => ({ id: d.id, ...d.data() })),
+      ...vente,
+      ...akseptert,
     ].filter(u => _dagerSiden(u.opprettet) <= UTF_UTLOP_DAGER)
      .sort((a, b) => (b.opprettet?.toMillis?.() ?? 0) - (a.opprettet?.toMillis?.() ?? 0));
 
@@ -463,13 +502,19 @@ async function _lastSisteResultater(klubbId, spillere) {
   if (!el || !db || !klubbId) return;
 
   try {
-    const [ferdigSnap, avvistSnap] = await Promise.all([
-      getDocs(query(collection(db, SAM.UTFORDRINGER), where('klubbId', '==', klubbId), where('status', '==', UTF_STATUS.FERDIG))),
-      getDocs(query(collection(db, SAM.UTFORDRINGER), where('klubbId', '==', klubbId), where('status', '==', UTF_STATUS.AVVIST))),
-    ]);
-
-    const ferdig = ferdigSnap.docs.map(d => ({ id: d.id, ...d.data(), _type: 'ferdig' }));
-    const avvist = avvistSnap.docs.map(d => ({ id: d.id, ...d.data(), _type: 'avvist' }));
+    let ferdig, avvist;
+    const fraLytter = _utfordringerFraLytter(klubbId);
+    if (fraLytter) {
+      ferdig = fraLytter.filter(u => u.status === UTF_STATUS.FERDIG).map(u => ({ ...u, _type: 'ferdig' }));
+      avvist = fraLytter.filter(u => u.status === UTF_STATUS.AVVIST).map(u => ({ ...u, _type: 'avvist' }));
+    } else {
+      const [ferdigSnap, avvistSnap] = await Promise.all([
+        getDocs(query(collection(db, SAM.UTFORDRINGER), where('klubbId', '==', klubbId), where('status', '==', UTF_STATUS.FERDIG))),
+        getDocs(query(collection(db, SAM.UTFORDRINGER), where('klubbId', '==', klubbId), where('status', '==', UTF_STATUS.AVVIST))),
+      ]);
+      ferdig = ferdigSnap.docs.map(d => ({ id: d.id, ...d.data(), _type: 'ferdig' }));
+      avvist = avvistSnap.docs.map(d => ({ id: d.id, ...d.data(), _type: 'avvist' }));
+    }
 
     const alle = [...ferdig, ...avvist]
       .sort((a, b) => (b.avsluttet?.toMillis?.() ?? 0) - (a.avsluttet?.toMillis?.() ?? 0))
@@ -581,9 +626,8 @@ export async function visUtfordrerSeksjon(motstanderSpiller) {
 
   let utfordrerSpiller;
   try {
-    const snap = await getDoc(doc(db, SAM.SPILLERE, aktivSpillerId));
-    if (!snap.exists()) { el.innerHTML = ''; return; }
-    utfordrerSpiller = { id: snap.id, ...snap.data() };
+    utfordrerSpiller = await _hentSpiller(aktivSpillerId);
+    if (!utfordrerSpiller) { el.innerHTML = ''; return; }
   } catch (e) {
     el.innerHTML = '';
     return;
@@ -723,13 +767,10 @@ window.sendUtfordring = async function(motstanderId) {
   const format = parseInt(document.getElementById('utf-gp-format-velger')?.value ?? '11');
 
   try {
-    const [utfSnap, motSnap] = await Promise.all([
-      getDoc(doc(db, SAM.SPILLERE, aktivSpillerId)),
-      getDoc(doc(db, SAM.SPILLERE, motstanderId)),
+    const [utfSpiller, motSpiller] = await Promise.all([
+      _hentSpiller(aktivSpillerId), _hentSpiller(motstanderId),
     ]);
-    if (!utfSnap.exists() || !motSnap.exists()) return;
-    const utfSpiller = { id: utfSnap.id, ...utfSnap.data() };
-    const motSpiller = { id: motSnap.id, ...motSnap.data() };
+    if (!utfSpiller || !motSpiller) return;
 
     const { ok, grunn } = await _kanUtfordre(utfSpiller, motSpiller, klubbId);
     if (!ok) { visMelding(grunn, 'advarsel'); return; }
@@ -749,8 +790,8 @@ window.aksepterUtfordring = async function(utfordringId) {
     visMelding('Utfordring akseptert! Avtal tid med motstanderen.');
     const motstanderId = document.getElementById('utf-seksjon')?.dataset?.motstanderId;
     if (motstanderId) {
-      const snap = await getDoc(doc(db, SAM.SPILLERE, motstanderId));
-      if (snap.exists()) await visUtfordrerSeksjon({ id: snap.id, ...snap.data() });
+      const mot = await _hentSpiller(motstanderId);
+      if (mot) await visUtfordrerSeksjon(mot);
     }
   } catch (e) {
     visFBFeil('Feil ved aksept: ' + (e?.message ?? e));
@@ -764,8 +805,8 @@ window.avvisUtfordring = async function(utfordringId) {
     visMelding('Utfordring avvist. 🐥');
     const motstanderId = document.getElementById('utf-seksjon')?.dataset?.motstanderId;
     if (motstanderId) {
-      const snap = await getDoc(doc(db, SAM.SPILLERE, motstanderId));
-      if (snap.exists()) await visUtfordrerSeksjon({ id: snap.id, ...snap.data() });
+      const mot = await _hentSpiller(motstanderId);
+      if (mot) await visUtfordrerSeksjon(mot);
     }
   } catch (e) {
     visFBFeil('Feil ved avvisning: ' + (e?.message ?? e));
@@ -806,8 +847,8 @@ window.trekkTilbakeUtfordring = async function(utfordringId) {
     visMelding('Utfordring trukket tilbake.');
     const motstanderId = document.getElementById('utf-seksjon')?.dataset?.motstanderId;
     if (motstanderId) {
-      const snap = await getDoc(doc(db, SAM.SPILLERE, motstanderId));
-      if (snap.exists()) await visUtfordrerSeksjon({ id: snap.id, ...snap.data() });
+      const mot = await _hentSpiller(motstanderId);
+      if (mot) await visUtfordrerSeksjon(mot);
     }
   } catch (e) { visFBFeil('Feil: ' + (e?.message ?? e)); }
 };
@@ -1063,8 +1104,8 @@ window.bekreftUtfordringGame = async function() {
       } else {
         const motstanderId = document.getElementById('utf-seksjon')?.dataset?.motstanderId;
         if (motstanderId) {
-          const motSnap = await getDoc(doc(db, SAM.SPILLERE, motstanderId));
-          if (motSnap.exists()) await visUtfordrerSeksjon({ id: motSnap.id, ...motSnap.data() });
+          const mot = await _hentSpiller(motstanderId);
+          if (mot) await visUtfordrerSeksjon(mot);
         }
       }
     } else {

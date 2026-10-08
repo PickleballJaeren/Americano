@@ -212,6 +212,28 @@ export async function hentAlleTurneringer() {
 // turneringer (spiller1/spiller2 på lag), slår sammen og
 // dedupliserer på navn (case-insensitiv).
 // ════════════════════════════════════════════════════════
+// Navn fra tidligere turneringer endres sjelden — cache i 5 min per klubb,
+// slik at hver «legg til lag» ikke leser alle klubbens turneringer på nytt.
+// Den aktive turneringens lag flettes alltid inn ferskt fra minnet.
+const KJENTE_TURNERINGSNAVN_TTL_MS = 5 * 60 * 1000;
+let _kjenteTurneringsnavnCache = null; // { klubbId, tid, navn: string[] }
+
+function _navnFraLag(lag, leggTil) {
+  (lag ?? []).forEach(l => {
+    if (l.spiller1) leggTil(l.spiller1);
+    if (l.spiller2) leggTil(l.spiller2);
+    // Lagspill — 4 spillere (A1/A2/B1/B2) i stedet for par
+    if (l.spillere) {
+      ['A1', 'A2', 'B1', 'B2'].forEach(pos => { if (l.spillere[pos]) leggTil(l.spillere[pos]); });
+    }
+    // Fallback: split navn på ' / ' for eldre data
+    if (!l.spiller1 && !l.spillere && l.navn?.includes(' / ')) {
+      const [s1, s2] = l.navn.split(' / ');
+      leggTil(s1); leggTil(s2);
+    }
+  });
+}
+
 export async function hentKjenteSpillere() {
   const klubbId = _getAktivKlubbId();
   if (!klubbId || !db) return [];
@@ -227,46 +249,50 @@ export async function hentKjenteSpillere() {
   };
 
   try {
-    // 1. Ratingliste (players-samlingen)
-    const ratSnap = await getDocs(
-      query(collection(db, 'players'),
-        where('klubbId', '==', klubbId)
-      )
-    );
-    ratSnap.docs.forEach(d => {
-      const data = d.data();
-      if (data.navn) leggTil(data.navn);
-    });
+    // 1. Ratingliste (players-samlingen) — spiller-lytteren holder
+    //    app.spillere oppdatert, så Firestore spørres kun som reserve.
+    const lokale = (app.spillere ?? []).filter(s => s.klubbId === klubbId);
+    if (lokale.length) {
+      lokale.forEach(s => { if (s.navn) leggTil(s.navn); });
+    } else {
+      const ratSnap = await getDocs(
+        query(collection(db, 'players'),
+          where('klubbId', '==', klubbId)
+        )
+      );
+      ratSnap.docs.forEach(d => {
+        const data = d.data();
+        if (data.navn) leggTil(data.navn);
+      });
+    }
   } catch (e) {
     console.warn('[hentKjenteSpillere] ratingliste:', e?.message);
   }
 
   try {
     // 2. Alle turneringer — hent spiller1/spiller2 fra lag
-    const tSnap = await getDocs(
-      query(collection(db, TS.TURNERINGER),
-        where('klubbId', '==', klubbId),
-        where('status', '!=', 'slettet'),
-        orderBy('status'),
-        orderBy('opprettet', 'desc')
-      )
-    );
-    tSnap.docs.forEach(d => {
-      const lag = d.data().lag ?? [];
-      lag.forEach(l => {
-        if (l.spiller1) leggTil(l.spiller1);
-        if (l.spiller2) leggTil(l.spiller2);
-        // Lagspill — 4 spillere (A1/A2/B1/B2) i stedet for par
-        if (l.spillere) {
-          ['A1', 'A2', 'B1', 'B2'].forEach(pos => { if (l.spillere[pos]) leggTil(l.spillere[pos]); });
-        }
-        // Fallback: split navn på ' / ' for eldre data
-        if (!l.spiller1 && !l.spillere && l.navn?.includes(' / ')) {
-          const [s1, s2] = l.navn.split(' / ');
-          leggTil(s1); leggTil(s2);
-        }
-      });
-    });
+    const c = _kjenteTurneringsnavnCache;
+    let navnFraTurneringer;
+    if (c && c.klubbId === klubbId && Date.now() - c.tid < KJENTE_TURNERINGSNAVN_TTL_MS) {
+      navnFraTurneringer = c.navn;
+    } else {
+      const tSnap = await getDocs(
+        query(collection(db, TS.TURNERINGER),
+          where('klubbId', '==', klubbId),
+          where('status', '!=', 'slettet'),
+          orderBy('status'),
+          orderBy('opprettet', 'desc')
+        )
+      );
+      navnFraTurneringer = [];
+      tSnap.docs.forEach(d => _navnFraLag(d.data().lag, n => { if (n) navnFraTurneringer.push(n); }));
+      _kjenteTurneringsnavnCache = { klubbId, tid: Date.now(), navn: navnFraTurneringer };
+    }
+    navnFraTurneringer.forEach(leggTil);
+    // Aktiv turnering kan ha fått nye lag siden cachen ble bygget
+    if (app.aktivTurnering?.klubbId === klubbId || app.aktivTurnering?.klubbId == null) {
+      _navnFraLag(app.aktivTurnering?.lag, leggTil);
+    }
   } catch (e) {
     console.warn('[hentKjenteSpillere] turneringer:', e?.message);
   }

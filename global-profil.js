@@ -13,7 +13,22 @@ import { visMelding, visFBFeil, escHtml } from './ui.js';
 import { lagInitialer } from './render-helpers.js';
 import { setAktivSlettSpillerId } from './spillere.js';
 import { visUtfordrerSeksjon } from './utfordrer.js';
-import { visRivalSeksjon, visMerker, visGoatPoengForSpiller } from './hall-of-fame.js';
+import {
+  visRivalSeksjon, visMerker, visGoatPoengForSpiller,
+  hentAlleKamperForSpillerCachet, hentHistorikkForSpillerCachet, hentTreningDatoerCachet,
+} from './hall-of-fame.js';
+
+/**
+ * Spillerdata fra den levende spiller-lytteren (app.spillere) når spilleren
+ * finnes der — ellers ett getDoc-kall. Lytteren holder dataene ferske, så
+ * et eget getDoc ville bare lese det samme dokumentet på nytt.
+ */
+async function _hentSpiller(spillerId) {
+  const lokal = (app.spillere ?? []).find(s => s.id === spillerId);
+  if (lokal) return { ...lokal };
+  const snap = await getDoc(doc(db, SAM.SPILLERE, spillerId));
+  return snap.exists() ? { id: snap.id, ...snap.data() } : null;
+}
 
 // ── Avhengigheter injisert ───────────────────────────────
 let _naviger = () => {};
@@ -128,23 +143,28 @@ async function hentKampStatistikk(spillerId) {
 
   let kamper = [];
   try {
-    const [s1, s2, s3, s4] = await Promise.all([
-      getDocs(query(collection(db, SAM.KAMPER), where('lag1_s1', '==', spillerId), where('ferdig', '==', true))),
-      getDocs(query(collection(db, SAM.KAMPER), where('lag1_s2', '==', spillerId), where('ferdig', '==', true))),
-      getDocs(query(collection(db, SAM.KAMPER), where('lag2_s1', '==', spillerId), where('ferdig', '==', true))),
-      getDocs(query(collection(db, SAM.KAMPER), where('lag2_s2', '==', spillerId), where('ferdig', '==', true))),
+    // Delt, cachet henting (samme kilde som merker og sammenligning)
+    const [spillerKamper, klubbDatoer] = await Promise.all([
+      hentAlleKamperForSpillerCachet(spillerId),
+      hentTreningDatoerCachet(_getAktivKlubbId()),
     ]);
-    const sett = new Map();
-    for (const snap of [s1, s2, s3, s4]) snap.docs.forEach(d => sett.set(d.id, { id: d.id, ...d.data() }));
+    const sett = new Map(spillerKamper.map(k => [k.id, k]));
 
     // Hent avsluttetDato for alle unike treninger — brukes som primærnøkkel
     // for å sortere kamper på tvers av treninger korrekt.
     // rundeNr er kun unik innad i én trening (alle starter på 1, 2, 3...).
+    // Datoene hentes fra klubbens (cachede) treningsliste; kun treninger som
+    // ikke finnes der (f.eks. nettopp opprettet) slås opp med getDoc.
     const treningIds = [...new Set([...sett.values()].map(k => k.treningId).filter(Boolean))];
     const treningDatoMap = {};
-    if (treningIds.length) {
+    const mangler = [];
+    treningIds.forEach(id => {
+      if (id in klubbDatoer) treningDatoMap[id] = klubbDatoer[id];
+      else mangler.push(id);
+    });
+    if (mangler.length) {
       const treningSnaps = await Promise.all(
-        treningIds.map(id => getDoc(doc(db, SAM.TRENINGER, id)))
+        mangler.map(id => getDoc(doc(db, SAM.TRENINGER, id)))
       );
       treningSnaps.forEach(snap => {
         if (snap.exists()) {
@@ -289,8 +309,7 @@ export async function lastProfilSingelHistorikk(spillerId, erGlobal, diagramRefs
       .map(d => ({ id: d.id, ...d.data() }))
       .sort((a, b) => (a.dato?.toMillis?.() ?? 0) - (b.dato?.toMillis?.() ?? 0));
 
-    const spillerSnap = await getDoc(doc(db, SAM.SPILLERE, spillerId));
-    const spiller     = spillerSnap.exists() ? spillerSnap.data() : {};
+    const spiller     = (await _hentSpiller(spillerId)) ?? {};
     const singelRating = spiller.singelRating ?? null;
 
     if (ratingEl) ratingEl.textContent = singelRating != null ? singelRating : '—';
@@ -355,9 +374,8 @@ export async function apneGlobalProfil(spillerId) {
 
   let spiller;
   try {
-    const snap = await getDoc(doc(db, SAM.SPILLERE, spillerId));
-    if (!snap.exists()) { visMelding('Spiller ikke funnet.', 'feil'); return; }
-    spiller = { id: snap.id, ...snap.data() };
+    spiller = await _hentSpiller(spillerId);
+    if (!spiller) { visMelding('Spiller ikke funnet.', 'feil'); return; }
   } catch (e) {
     visFBFeil('Kunne ikke hente spiller: ' + (e?.message ?? e));
     return;
@@ -384,8 +402,8 @@ export async function apneGlobalProfil(spillerId) {
 
   let historikk = [];
   try {
-    const snap = await getDocs(query(collection(db, SAM.HISTORIKK), where('spillerId', '==', spillerId)));
-    historikk = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => (a.dato?.toMillis?.() ?? 0) - (b.dato?.toMillis?.() ?? 0));
+    // Delt, cachet henting (samme som Hall of Fame / økt-profil)
+    historikk = [...await hentHistorikkForSpillerCachet(spillerId)];
   } catch (e) {
     console.warn('Historikk ikke tilgjengelig:', e?.message ?? e);
   }
@@ -456,8 +474,9 @@ export async function apneGlobalProfil(spillerId) {
 
   if (db && spillerId) {
     try {
-      const snap = await getDoc(doc(db, SAM.SPILLERE, spillerId));
-      if (snap.exists()) await visUtfordrerSeksjon({ id: snap.id, ...snap.data() });
+      // Gjenbruk spillerdata hentet over (lytteren holder dem ferske)
+      const fersk = (await _hentSpiller(spillerId)) ?? spiller;
+      await visUtfordrerSeksjon(fersk);
     } catch (_) {}
   }
 }
