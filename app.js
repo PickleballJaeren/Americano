@@ -121,6 +121,7 @@ const KLUBBER = {
   'fokus-pickleball':  { navn: 'Fokus Pickleball',  pin: '4350', demo: false },
   'tsi-pickleball':    { navn: 'TSI Pickleball',    pin: '9299', demo: false },
   'loten-pickleball':  { navn: 'Løten Tennisklubb', pin: '2341', demo: false },
+  'aalborg-pickleball': { navn: 'Aalborg Pickleball Club', pin: '9000', demo: false },
   'demo':              { navn: 'Demo',               pin: null,   demo: true  },
 };
 
