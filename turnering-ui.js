@@ -85,9 +85,21 @@ window.apneLiveViewer = function() {
   window.open(url, '_blank');
 };
 
+/** Kun admin, aldri i Demo (se krevAdminForDeling i app.js). */
+function _krevAdminForDeling(tittel, cb) {
+  if (typeof window.krevAdminForDeling === 'function') window.krevAdminForDeling(tittel, cb);
+  else _krevAdmin(tittel, 'Kun administrator kan dele lenken.', cb);
+}
+
 window.visDelModal = function() {
   const id = _aktivTurneringId;
   if (!id) { visMelding('Ingen aktiv turnering.', 'advarsel'); return; }
+  _krevAdminForDeling('Del live-visning', _visDelModalInnhold);
+};
+
+function _visDelModalInnhold() {
+  const id = _aktivTurneringId;
+  if (!id) return;
 
   const base = location.href.replace(/[?#].*$/, '').replace(/index\.html$/, '');
   const url  = `${base}viewer.html?vis=${encodeURIComponent(id)}`;
@@ -98,7 +110,7 @@ window.visDelModal = function() {
 
   // Generer QR-kode etter at modalen er synlig
   setTimeout(() => lagQRKode(document.getElementById('del-qr-boks'), url, 132), 50);
-};
+}
 
 window.lukkDelModal = function() {
   document.getElementById('modal-del-live').style.display = 'none';
@@ -300,6 +312,11 @@ export async function apneTurneringFraLenke(id) {
  * kobles direkte til turneringen uten å måtte velge klubb manuelt.
  */
 window.delTurneringLenke = function() {
+  if (!_aktivTurneringId || !_getAktivKlubbId()) return;
+  _krevAdminForDeling('Del turnering', _delTurneringLenkeInnhold);
+};
+
+function _delTurneringLenkeInnhold() {
   const id      = _aktivTurneringId;
   const klubbId = _getAktivKlubbId();
   if (!id || !klubbId) { return; }
@@ -316,7 +333,7 @@ window.delTurneringLenke = function() {
   } else {
     prompt('Kopier lenken:', url);
   }
-};
+}
 
 // ════════════════════════════════════════════════════════
 // NY TURNERING — modal

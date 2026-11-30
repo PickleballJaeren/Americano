@@ -145,6 +145,26 @@ function krevAdminMedDemo(tittel, tekst, callback) {
 // Overstyr window.krevAdmin slik at inline onclick-attributter også bruker wrapperen
 window.krevAdmin = krevAdminMedDemo;
 
+// ════════════════════════════════════════════════════════
+// DELING — kun admin, aldri i Demo
+// Alle delingsknapper (appen, økt-lenke, live-visning, turnering) går
+// gjennom denne. I Demo er ingen admin, så deling er sperret helt
+// (knappene skjules også via body.demo-modus — se index.html).
+// MERK: dette gjør deling vanskeligere, ikke umulig — adressen kan
+// fortsatt kopieres fra nettleseren.
+// ════════════════════════════════════════════════════════
+window.erDemoKlubb = () => !!getAktivKlubb()?.demo;
+
+function krevAdminForDeling(tittel, callback) {
+  if (window.erDemoKlubb()) {
+    visMelding('Deling er ikke tilgjengelig i Demo.', 'advarsel');
+    return;
+  }
+  // Vanlig klubb: krev PIN (ingen demo-unntak her)
+  _krevAdminBase(tittel, 'Kun administrator kan dele lenker til appen.', callback, false);
+}
+window.krevAdminForDeling = krevAdminForDeling;
+
 function byttKlubb(klubbId) {
   // Stopp alle lyttere fra forrige klubb før vi bytter
   stoppUtfordrerLytter();
@@ -252,6 +272,8 @@ function oppdaterKlubbUI() {
   // Vis/skjul demo-info
   const demoInfo = document.getElementById('demo-info');
   if (demoInfo) demoInfo.style.display = erDemo ? 'block' : 'none';
+  // Skjuler alle delingsknapper i Demo (CSS-regel .demo-modus .del-knapp i index.html)
+  document.body.classList.toggle('demo-modus', erDemo);
 
   // Sett riktig verdi i select
   const velger = document.getElementById('klubb-velger');
@@ -438,6 +460,10 @@ function oppdaterMixLiveKnapp() {
 
 function apneMixLiveModal() {
   if (!app.treningId) { visMelding('Ingen aktiv økt.', 'feil'); return; }
+  krevAdminForDeling('Del live-visning', _visMixLiveModal);
+}
+function _visMixLiveModal() {
+  if (!app.treningId) { visMelding('Ingen aktiv økt.', 'feil'); return; }
   const url       = lagMixLiveUrl();
   const skjermUrl = lagMixSkjermUrl();
   const urlEl        = document.getElementById('mix-live-url');
@@ -603,7 +629,7 @@ function settHjemLogo(src) {
 window.settHjemLogo = settHjemLogo;
 
 window.visDelAppModal = function() {
-  krevAdminMedDemo('Del appen', 'Kun administrator kan dele applenken.', () => {
+  krevAdminForDeling('Del appen', () => {
     const url = location.href.replace(/[?#].*$/, '');
     document.getElementById('del-app-url-tekst').textContent = url;
     document.getElementById('del-app-kopiert').textContent = '';

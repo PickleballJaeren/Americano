@@ -375,10 +375,24 @@ export async function startTrening() {
   }
 }
 export function delLenke() {
+  // Kun admin, aldri i Demo (se krevAdminForDeling i app.js)
+  const del = () => _delOktLenke();
+  if (typeof window.krevAdminForDeling === 'function') window.krevAdminForDeling('Del økt', del);
+  else _krevAdmin('Del økt', 'Kun administrator kan dele lenken.', del);
+}
+
+function _delOktLenke() {
   const url = location.href;
   if (navigator.share) {
     navigator.share({ title: 'Pb Jæren Americano', url })
-      .catch(() => {});
+      .catch(e => {
+        // Delingsdialogen kan avvises når den åpnes etter PIN-dialogen — kopier i stedet
+        if (e?.name !== 'AbortError') {
+          navigator.clipboard?.writeText(url)
+            .then(() => visMelding('Lenke kopiert!'))
+            .catch(() => {});
+        }
+      });
   } else if (navigator.clipboard) {
     navigator.clipboard.writeText(url).then(() => {
       visMelding('Lenke kopiert!');
