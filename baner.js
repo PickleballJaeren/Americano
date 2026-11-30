@@ -655,7 +655,10 @@ let _b3Bane      = null;   // bane-objekt
 let _b3Par       = null;   // par-objekt (hvem spiller mot hvem)
 let _b3Games     = [];     // [{l1, l2}, ...] — registrerte games
 let _b3AktivGame = 0;      // 0-basert indeks
-let _b3Bekreftet = false;  // true etter at sluttresultat er bekreftet — blokkerer redigering
+let _b3Bekreftet = false;
+// Kjede av pågående autolagringer — LAGRE venter på denne, slik at en
+// autolagring (ferdig:false) aldri kan lande etter den endelige lagringen.
+let _b3Autolagring = Promise.resolve();  // true etter at sluttresultat er bekreftet — blokkerer redigering
 
 function _apneBestAv3Modal(bane, parOverstyr) {
   const parter = getParter(bane.spillere.length);
@@ -820,7 +823,20 @@ window.b3VelgPoeng = function(felt, verdi) {
     navigator.vibrate?.(30);
 
     // Autolagre dette gamet til Firestore
-    _b3AutolagreGame(_b3AktivGame, game).then(() => {
+    const gameIdx = _b3AktivGame;
+    const ctx = {
+      baneNr: _b3Bane?.baneNr,
+      par:    _b3Par,
+      games:  _b3Games.map(g => g ? { ...g } : null),
+    };
+    const gameKopi = { ...game };
+    const lagring = _b3Autolagring
+      .catch(() => {})
+      .then(() => _b3AutolagreGame(gameIdx, gameKopi, ctx));
+    _b3Autolagring = lagring;
+    lagring.then(() => {
+      // Modalen kan ha blitt lukket/åpnet for en annen kamp mens vi lagret
+      if (_b3Bane?.baneNr !== ctx.baneNr || _b3Par?.nr !== ctx.par?.nr) return;
       const stilling = _b3Stilling();
       if (stilling.ferdig) {
         // Alle games ferdige — oppdater UI og vent på manuell LAGRE
@@ -828,8 +844,11 @@ window.b3VelgPoeng = function(felt, verdi) {
       } else {
         // Gå tilbake til baneoversikten — neste game registreres ved neste klikk
         window.b3LukkModal();
-        visMelding(`✓ Game ${_b3AktivGame + 1} lagret`);
+        visMelding(`✓ Game ${gameIdx + 1} lagret`);
       }
+    }).catch(e => {
+      console.error('[b3 autolagring]', e);
+      visMelding('Autolagring feilet: ' + (e?.message ?? e), 'feil');
     });
   } else {
     // Åpne det andre feltet automatisk
@@ -838,18 +857,22 @@ window.b3VelgPoeng = function(felt, verdi) {
   _b3OppdaterUI();
 };
 
-async function _b3AutolagreGame(gameIdx, game) {
-  if (!db || !app.treningId || !_b3Bane || !_b3Par) return;
-  const baneNr = _b3Bane.baneNr;
-  const par    = _b3Par;
+async function _b3AutolagreGame(gameIdx, game, ctx) {
+  // ctx = øyeblikksbilde av bane/kamp/games da gamet ble registrert. Lagringen kan
+  // starte litt senere (den venter på forrige autolagring), og da kan modalen
+  // allerede være åpnet for en annen kamp — derfor brukes ikke globalene her.
+  if (!db || !app.treningId || !ctx?.baneNr || !ctx?.par) return;
+  const baneNr = ctx.baneNr;
+  const par    = ctx.par;
 
   // Hent eller finn kamp-ID
   const kampId = await _hentKampDokIdB3(`bane${baneNr}`, par.nr);
   if (!kampId) { visMelding('Fant ikke kamp-dokument.', 'feil'); return; }
 
   // Bygg oppdatert games-array (kun de som er spilt)
-  const gamesSpilt = _b3Games.filter(Boolean);
-  const stilling   = _b3Stilling();
+  const gamesSpilt = ctx.games.filter(Boolean);
+  const stilling   = { lag1: 0, lag2: 0 };
+  gamesSpilt.forEach(g => { if (g.l1 > g.l2) stilling.lag1++; else if (g.l2 > g.l1) stilling.lag2++; });
 
   // Oppdater Firestore — ferdig=false inntil bekreftet
   const batch = writeBatch(db);
@@ -962,7 +985,15 @@ window.b3LagreKamp = async function() {
   const lag1Poeng = stilling.lag1;
   const lag2Poeng = stilling.lag2;
 
+  const lagreKnapp = document.getElementById('b3-lagre-knapp');
+  if (lagreKnapp) { lagreKnapp.disabled = true; lagreKnapp.textContent = 'Lagrer…'; }
+
   try {
+    // Vent til alle autolagringer av enkelt-games er ferdige FØR den endelige
+    // lagringen — ellers kan en sen autolagring skrive ferdig:false/bekreftet:false
+    // over resultatet, slik at kampen ikke teller og NESTE RUNDE blokkeres.
+    await _b3Autolagring.catch(() => {});
+
     const kampId = await _hentKampDokIdB3(`bane${bane.baneNr}`, par.nr);
     if (!kampId) { visMelding('Fant ikke kamp-dokument.', 'feil'); return; }
 
@@ -989,6 +1020,7 @@ window.b3LagreKamp = async function() {
   } catch (e) {
     console.error('[b3LagreKamp]', e);
     visMelding('Lagring feilet: ' + (e?.message ?? e), 'feil');
+    _b3OppdaterUI();
   }
 };
 

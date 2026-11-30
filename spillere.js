@@ -7,7 +7,7 @@ import {
   query, where, orderBy, limit, serverTimestamp, writeBatch,
 } from './firebase.js';
 import { lagBatchHjelper } from './batch-helpers.js';
-import { app, erMix, erMixAB } from './state.js';
+import { app, erMix, erMixAB, erKval } from './state.js';
 import { getNivaaKlasse, getNivaaRatingHTML } from './rating.js';
 import { visMelding, visFBFeil, escHtml } from './ui.js';
 
@@ -65,17 +65,29 @@ function lagSpillerHTML(s, erAktiv, erVente) {
 }
 
 // Beregn aktiv/ventende-status basert på valgte spillere
+/**
+ * Hvor mange spillere som faktisk får bane.
+ * Konkurranse: 4 eller 5 per bane (5-spillerbaner) → baner × 5.
+ * Mix/Mix A/B/Opprykk: 4 per bane, resten hviler → baner × 4.
+ */
+function _kapasitet(min, er6Format) {
+  if (er6Format) return 6;
+  const erKonkurranse = !erMix() && !erKval();
+  return erKonkurranse ? (app.antallBaner ?? 0) * 5 : min;
+}
+
 function _beregnSpillerStatus() {
   const er6Format = app.antallBaner === 2 && app.valgtIds.size === 6;
   const min = er6Format ? 6 : app.antallBaner * 4;
+  const kap = _kapasitet(min, er6Format);
   const sorterteValgte = [...app.valgtIds]
     .map(id => (app.spillere ?? []).find(s => s.id === id))
     .filter(Boolean)
     .sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0));
   return {
     min, er6Format,
-    aktiveIds:   new Set(sorterteValgte.slice(0, min).map(s => s.id)),
-    ventendeIds: new Set(sorterteValgte.slice(min).map(s => s.id)),
+    aktiveIds:   new Set(sorterteValgte.slice(0, kap).map(s => s.id)),
+    ventendeIds: new Set(sorterteValgte.slice(kap).map(s => s.id)),
   };
 }
 
@@ -83,8 +95,9 @@ function _beregnSpillerStatus() {
 function _oppdaterSpillerTellere(min, er6Format) {
   const n = app.valgtIds.size;
   document.getElementById('valgt-antall').textContent  = n;
-  document.getElementById('aktive-antall').textContent = Math.min(n, min);
-  document.getElementById('vl-antall').textContent     = Math.max(0, n - min);
+  const kap = _kapasitet(min, er6Format);
+  document.getElementById('aktive-antall').textContent = Math.min(n, kap);
+  document.getElementById('vl-antall').textContent     = Math.max(0, n - kap);
 
   // Mix A/B: krev at alle valgte spillere er tildelt gruppe A eller B,
   // og at hver gruppe har minst 4 spillere

@@ -72,6 +72,11 @@ async function hentTrening() {
  * @param {number|null} forventetRunde — hvis satt, sjekkes mot Firestore-runden
  * @returns {Promise<object>} treningsdata
  */
+// En lås eldre enn dette regnes som forlatt (f.eks. telefonen ble låst eller
+// appen lukket midt i «Neste runde»). Uten utløp ble låsen stående til økten
+// ble auto-avsluttet etter 5 timer, og ingen kunne gå videre.
+const LAAS_UTLOP_MS = 90 * 1000;
+
 async function lassTrening(forventetRunde = null) {
   let treningsData = null;
 
@@ -83,13 +88,25 @@ async function lassTrening(forventetRunde = null) {
     const data = snap.data();
 
     if (data.status !== 'aktiv')     throw new Error('Økten er allerede avsluttet.');
-    if (data.laast === true)         throw new Error('En annen bruker jobber akkurat nå. Vent litt og prøv igjen.');
+    if (data.laast === true) {
+      const laastMs = data.laastTid?.toMillis?.() ?? 0;
+      // Låser uten tidsstempel (fra eldre versjon) eller eldre enn utløpstiden er forlatte
+      const erFersk = laastMs > 0 && (Date.now() - laastMs) < LAAS_UTLOP_MS;
+      if (erFersk) throw new Error('En annen bruker jobber akkurat nå. Vent litt og prøv igjen.');
+      console.warn('[Lås] Overtar forlatt lås fra', laastMs ? new Date(laastMs).toISOString() : 'ukjent tidspunkt');
+    }
 
     if (forventetRunde !== null && data.gjeldendRunde !== forventetRunde) {
       throw new Error(`Runden har blitt oppdatert av en annen bruker (runde ${data.gjeldendRunde}). Last siden på nytt.`);
     }
 
-    tx.update(ref, { laast: true });
+    tx.update(ref, {
+      laast:              true,
+      laastTid:           serverTimestamp(),
+      // Holder økten «levende» — 5-timersgrensen regnes fra siste aktivitet,
+      // ikke fra start. Ny runde og avslutning går alltid gjennom denne låsen.
+      sisteAktivitetDato: serverTimestamp(),
+    });
     treningsData = data;
   });
 
@@ -1230,7 +1247,7 @@ export async function avsluttTreningUI() {
         // Hvilende spiller får snittpoeng men ingen seir
         if (kamp.hviler_id) {
           if (!spillerTotaler[kamp.hviler_id]) {
-            spillerTotaler[kamp.hviler_id] = { spillerId: kamp.hviler_id, navn: kamp.hviler_navn ?? 'Ukjent', seire: 0, for: 0, imot: 0, diff: 0 };
+            spillerTotaler[kamp.hviler_id] = { spillerId: kamp.hviler_id, navn: kamp.hviler_navn ?? 'Ukjent', seire: 0, kamper: 0, for: 0, imot: 0, diff: 0 };
           }
           const hvilPoeng = kamp.hvilerPoeng ?? Math.ceil((kamp.lag1Poeng + kamp.lag2Poeng) / 2);
           spillerTotaler[kamp.hviler_id].for  += hvilPoeng;
@@ -1342,8 +1359,16 @@ export async function avsluttTreningUI() {
       ];
 
     } else {
-      // Konkurranse: bruk kun siste fullførte runde
-      const sisteFullforteRunde = fullforteRunder[fullforteRunder.length - 1];
+      // Konkurranse: bruk siste runde der ALLE kampene har poeng.
+      // (Tidligere holdt det med én kamp — da falt spillere på baner uten
+      //  poeng ut av sluttrangeringen og fikk ingen rating/resultat.)
+      // Finnes ingen komplett runde, brukes siste runde med poeng som før.
+      const komplettRunder = fullforteRunder.filter(rNr =>
+        alleKamper.filter(k => k.rundeNr === rNr).every(harPoeng)
+      );
+      const sisteFullforteRunde = komplettRunder.length
+        ? komplettRunder[komplettRunder.length - 1]
+        : fullforteRunder[fullforteRunder.length - 1];
       const kamperSisteRunde = alleKamper.filter(k => k.rundeNr === sisteFullforteRunde && harPoeng(k));
 
       const sisteRundeTotaler = {};
@@ -1372,6 +1397,16 @@ export async function avsluttTreningUI() {
           sisteRundeTotaler[spiller.id].imot   += deres;
           sisteRundeTotaler[spiller.id].diff   += mine - deres;
         });
+        // Hvilende spiller på 5-spillerbane får snittpoeng — samme regel som
+        // rundeskjermen (resultat.js), slik at lagret rekkefølge = vist rekkefølge
+        if (kamp.hviler_id) {
+          if (!sisteRundeTotaler[kamp.hviler_id]) {
+            sisteRundeTotaler[kamp.hviler_id] = { spillerId: kamp.hviler_id, navn: kamp.hviler_navn ?? 'Ukjent', seire: 0, kamper: 0, for: 0, imot: 0, diff: 0 };
+          }
+          const hvp = kamp.hvilerPoeng ?? Math.ceil((kamp.lag1Poeng + kamp.lag2Poeng) / 2);
+          sisteRundeTotaler[kamp.hviler_id].for  += hvp;
+          sisteRundeTotaler[kamp.hviler_id].diff += hvp;
+        }
       });
 
       const spillerTilBane = {};
@@ -1403,6 +1438,22 @@ export async function avsluttTreningUI() {
               .map((s, i) => ({ ...s, baneRang: i + 1 })),
           };
         });
+
+      // Spillere som har spilt i økten, men ikke var med i rangeringsrunden
+      // (venteliste, tatt ut, eller bane uten poeng): plasseres etter alle
+      // banene, rangert på hele øktens statistikk. Uten dette fikk de verken
+      // sluttplassering, resultat eller ratingendring.
+      const iRangering = new Set(Object.keys(sisteRundeTotaler));
+      const utenforRunden = Object.values(spillerTotaler)
+        .filter(s => !iRangering.has(s.spillerId))
+        .sort((a, b) => b.seire - a.seire || b.diff - a.diff || b.for - a.for);
+      if (utenforRunden.length) {
+        rangerteBaner.push({
+          baneNr:   Number.MAX_SAFE_INTEGER,   // sorteres sist
+          erSingel: false,
+          rangert:  utenforRunden.map((s, i) => ({ ...s, baneRang: i + 1 })),
+        });
+      }
     }
 
     const tsSnap = await getDocs(
@@ -1537,17 +1588,17 @@ export async function avsluttTreningUI() {
       const tsDocId = tsMap[r.spillerId]?.docId;
       if (tsDocId) batch.update(doc(db, SAM.TS, tsDocId), { sluttPlassering: r.sluttPlassering });
     });
-    // Commit rating/historikk/resultater — UTEN status-endring ennå.
-    // Status settes i eget kall etterpå slik at lyttere ikke trigges
-    // før alle resultater er synlige i Firestore.
-    batch.update(doc(db, SAM.TRENINGER, app.treningId), { laast: false });
-    await batch.commit();
-
-    // Nå er alle resultater skrevet — sett status til avsluttet.
-    await updateDoc(doc(db, SAM.TRENINGER, app.treningId), {
-      status: 'avsluttet',
+    // Status settes i SAMME batch som rating/historikk/resultater. En batch er
+    // atomisk: enten blir alt skrevet, eller ingenting. Tidligere var status et
+    // eget kall etterpå — feilet det (nettbrudd), sto økten som aktiv, og et
+    // nytt forsøk skrev resultater og ratinghistorikk én gang til (duplikater).
+    // Lytterne ser statusendringen og resultatene samtidig, siden de committes sammen.
+    batch.update(doc(db, SAM.TRENINGER, app.treningId), {
+      laast:         false,
+      status:        'avsluttet',
       avsluttetDato: serverTimestamp(),
     });
+    await batch.commit();
 
     sessionStorage.removeItem('aktivTreningId'); sessionStorage.removeItem('aktivTreningKlubbId'); localStorage.removeItem('aktivTreningId'); localStorage.removeItem('aktivTreningKlubbId');
     try { history.replaceState(null, '', location.pathname); } catch (_) {}
@@ -1975,6 +2026,7 @@ export async function triggerSluttfase(ekstraSpillerGruppe = 'topp') {
       gjeldendRunde: nyRunde, baneOversikt: nyBaneOversikt, venteliste: nyVenteliste, laast: false,
       kvalFase: 'sluttfase',
       kvalSluttfaseStartRunde: nyRunde,
+      sisteAktivitetDato: serverTimestamp(),
       kvalToppgruppe: toppSpillere.map(s => s.id),
       kvalBunngruppe: bunnSpillere.map(s => s.id),
       kvalPlayedWithA: {}, kvalPlayedAgainstA: {}, kvalGamesPlayedA: {}, kvalSitOutCountA: {}, kvalLastSitOutRundeA: {},

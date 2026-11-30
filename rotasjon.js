@@ -111,18 +111,18 @@ export function fordelBaner(spillere, antallBaner, poengPerKamp = 17) {
     ];
   }
 
-  // ── Beregn antall 5-spillerbaner som trengs ──
-  // Vi løser: antall5*5 + antall4*4 = n, antall5 + antall4 = antallBaner
-  // → antall5 = n - antallBaner*4
-  const ønsketBaner = antallBaner ?? 0;
-  const antall5ønsket = n - ønsketBaner * 4;
-  const kanBrukeØnsket = ønsketBaner > 0
-    && antall5ønsket >= 0
-    && antall5ønsket <= ønsketBaner;
-
-  // Hvis ønsket antall ikke lar seg løse, fall tilbake til automatisk
-  const antall5 = kanBrukeØnsket ? antall5ønsket : (n % 4);
-  const totBaner = kanBrukeØnsket ? ønsketBaner : (antall5 + Math.floor((n - antall5 * 5) / 4));
+  // ── Beregn antall baner og 5-spillerbaner ──
+  // Valgt antall baner respekteres alltid (aldri flere baner enn admin har).
+  // Hver bane tar 4 eller 5 spillere:
+  //   antall5 = n − baner×4, begrenset til 0…baner
+  // Spillere utover baner×5 får ikke bane — startTrening() setter dem
+  // på ventelisten (de lavest ratede, siden listen er sortert synkende).
+  // (Tidligere ble det i stedet laget EKSTRA baner, f.eks. 4 baner for
+  //  17 spillere selv om admin hadde valgt 3.)
+  const ønsketBaner = antallBaner > 0 ? antallBaner : Math.floor(n / 4);
+  const totBaner    = Math.min(ønsketBaner, Math.floor(n / 4));
+  if (totBaner < 1) return [];
+  const antall5     = Math.min(Math.max(n - totBaner * 4, 0), totBaner);
 
   // Bygg en tilfeldig blanding av banestørrelser (5 og 4)
   const baneStorr = [];
