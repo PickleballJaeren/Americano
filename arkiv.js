@@ -105,6 +105,7 @@ function _byggOktKort(item) {
   const erAktiv = t.status === 'aktiv';
   const runder  = t.gjeldendRunde ?? 1;
   const baner   = t.antallBaner   ?? '?';
+  const utenRating = t.ratingAktiv === false;
 
   return `<div class="kort bane-kort-klikk" style="margin-bottom:10px" data-treningid="${item.id}" onclick="apneTreningsdetaljFraDom(this)">
     <div class="kort-hode arkiv-kort-hode">
@@ -114,7 +115,7 @@ function _byggOktKort(item) {
       </div>
       <div class="arkiv-kort-høyre">
         <div class="${erAktiv ? 'arkiv-kort-status-aktiv' : 'arkiv-kort-status-avsl'}">${erAktiv ? '● Aktiv' : 'Avsluttet'}</div>
-        <div class="arkiv-kort-meta">${baner} baner • ${runder} runder</div>
+        <div class="arkiv-kort-meta">${baner} baner • ${runder} runder${utenRating ? ' • <span style="color:var(--orange)">uten rating</span>' : ''}</div>
       </div>
       ${_byggChevron()}
     </div>
@@ -461,6 +462,7 @@ export async function apneTreningsdetalj(treningId) {
       { ikon: '🔄', tekst: gjeldendRunde + ' runder' },
       { ikon: '👥', tekst: antallSpillere + ' deltakere' },
       { ikon: '🎯', tekst: poengPerKamp + ' poeng/kamp' },
+      ...(t.ratingAktiv === false ? [{ ikon: '⚖️', tekst: 'Uten rating' }] : []),
     ]);
 
     // Hent sluttresultater og alle kamper parallelt
@@ -494,10 +496,11 @@ export async function apneTreningsdetalj(treningId) {
       const modus       = resultater[0]?.spillModus ?? t.spillModus ?? 'konkurranse';
       const erMixArkiv  = modus === 'mix' || modus === 'mix-ab';
       const erKvalArkiv = modus === 'kvalifisering';
+      const erUtenRatingArkiv = t.ratingAktiv === false || resultater[0]?.ratingAktiv === false;
 
       const ratingSeksjonEl = document.getElementById('detalj-rating-seksjon');
       const ratingKortEl    = document.getElementById('detalj-rating')?.closest?.('.kort');
-      if (erMixArkiv || erKvalArkiv) {
+      if (erMixArkiv || erKvalArkiv || erUtenRatingArkiv) {
         if (ratingSeksjonEl) ratingSeksjonEl.style.display = 'none';
         if (ratingKortEl)    ratingKortEl.style.display    = 'none';
       } else {
@@ -541,16 +544,18 @@ export async function apneTreningsdetalj(treningId) {
             <div class="lb-plass${r.sluttPlassering <= 3 ? ' topp3' : ''}">${r.sluttPlassering}</div>
             <div class="lb-avatar">${ini}</div>
             <div class="lb-navn">${escHtml(r.spillerNavn ?? 'Ukjent')}</div>
-            <div style="text-align:right">
-              <div style="font-family:'DM Mono',monospace;font-size:15px;color:var(--muted2)">${r.ratingEtter ?? '—'}</div>
-              <div class="lb-endring ${(r.ratingEndring ?? 0) >= 0 ? 'pos' : 'neg'}">
-                ${(r.ratingEndring ?? 0) >= 0 ? '+' : ''}${r.ratingEndring ?? 0}
-              </div>
+            <div style="text-align:right">${erUtenRatingArkiv
+              ? `<div style="font-family:'DM Mono',monospace;font-size:15px;color:var(--white)">${r.totalPoeng ?? 0} p</div>
+                 <div style="font-size:12px;color:var(--muted2)">${r.seire ?? 0} seire</div>`
+              : `<div style="font-family:'DM Mono',monospace;font-size:15px;color:var(--muted2)">${r.ratingEtter ?? '—'}</div>
+                 <div class="lb-endring ${(r.ratingEndring ?? 0) >= 0 ? 'pos' : 'neg'}">
+                   ${(r.ratingEndring ?? 0) >= 0 ? '+' : ''}${r.ratingEndring ?? 0}
+                 </div>`}
             </div>
           </div>`;
         }).join('');
 
-        document.getElementById('detalj-rating').innerHTML = resultater.map(r => `
+        if (!erUtenRatingArkiv) document.getElementById('detalj-rating').innerHTML = resultater.map(r => `
           <div class="lb-rad" style="cursor:default">
             <div style="flex:1;font-size:17px">${escHtml(r.spillerNavn ?? 'Ukjent')}</div>
             <div style="font-family:'DM Mono',monospace;font-size:15px;color:var(--muted2);margin-right:10px">

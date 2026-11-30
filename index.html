@@ -146,6 +146,19 @@
         <div id="scoring-info-best3" style="font-size:13px;color:var(--muted2);margin-top:8px;display:none">
           Best av 3 games til 11 — vinner tar 2 av 3.
         </div>
+
+        <!-- Rating på/av — låses når økten startes -->
+        <div style="margin-top:14px;display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 14px;background:var(--navy3);border:1px solid var(--border);border-radius:10px">
+          <div>
+            <div style="font-size:16px;font-weight:500">⚖️ Oppdater rating</div>
+            <div id="rating-aktiv-info" style="font-size:13px;color:var(--muted2);margin-top:2px">Resultatene gir ratingendring når økten avsluttes</div>
+          </div>
+          <label class="t-toggle">
+            <input type="checkbox" id="toggle-rating-aktiv" checked onchange="settRatingAktiv(this.checked)">
+            <span class="t-toggle-spor"></span>
+          </label>
+        </div>
+        <div style="font-size:12px;color:var(--muted);margin-top:6px">Kan ikke endres etter at økten er startet.</div>
       </div>
     </div></div>
     <div class="seksjon-etikett">Konfigurasjon</div>
@@ -366,6 +379,7 @@
       <div class="app-sub" style="display:flex;align-items:center;gap:6px">
         <span id="baner-hdr-sub">Baneoversikt</span>
         <span id="mix-modus-merke" style="display:none;align-items:center;gap:3px;font-size:11px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;background:rgba(34,197,94,.15);color:var(--green2);border:1px solid rgba(34,197,94,.3);border-radius:4px;padding:1px 6px">🎲 Mix</span>
+        <span id="uten-rating-merke" style="display:none;align-items:center;gap:3px;font-size:11px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;background:rgba(234,88,12,.15);color:var(--orange);border:1px solid rgba(234,88,12,.3);border-radius:4px;padding:1px 6px">Uten rating</span>
       </div>
     </div>
     <div class="header-right" style="gap:8px">
@@ -393,7 +407,10 @@
     <button class="app-logo" onclick="krevAdmin('Administratortilgang','Tast PIN for å få admin-tilgang til pågående økt.',()=>visHjemStatus())" style="border:none;cursor:pointer;background:inherit" title="Admin-tilgang">PB</button>
     <div>
       <div class="app-name">Runde <span id="tilskuer-runde-hdr">1</span></div>
-      <div class="app-sub" id="tilskuer-hdr-sub">Baneoversikt</div>
+      <div class="app-sub" style="display:flex;align-items:center;gap:6px">
+        <span id="tilskuer-hdr-sub">Baneoversikt</span>
+        <span id="tilskuer-uten-rating-merke" style="display:none;align-items:center;font-size:11px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;background:rgba(234,88,12,.15);color:var(--orange);border:1px solid rgba(234,88,12,.3);border-radius:4px;padding:1px 6px">Uten rating</span>
+      </div>
     </div>
     <div class="header-right">
       <button class="knapp knapp-omriss knapp-liten" onclick="delLenke()" title="Del lenke til denne økten">🔗 Del</button>

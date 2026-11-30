@@ -23,6 +23,9 @@ export const app = {
   er6SpillerFormat:  false,
   // 'americano' | 'best_of_3'
   scoringsFormat:    'americano',
+  // Konkurranse: false = økten gir ingen ratingendring. Låses ved øktstart
+  // (lagres som ratingAktiv på treningsdokumentet) og kan ikke endres underveis.
+  ratingAktiv:       true,
   // true når økt er aktiv og baner vises
   _oektAktiv:        false,
   // 'konkurranse' | 'mix' | 'mix-ab'

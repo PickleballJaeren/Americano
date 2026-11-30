@@ -338,6 +338,25 @@ function settScoringFormat(format) {
 }
 window.settScoringFormat = settScoringFormat;
 
+/**
+ * Konkurranse: velg om økten skal gi ratingendring.
+ * Kan kun velges i oppsettet — verdien låses på økten når den startes.
+ * @param {boolean} aktiv
+ */
+function settRatingAktiv(aktiv) {
+  app.ratingAktiv = aktiv !== false;
+  const bryter = document.getElementById('toggle-rating-aktiv');
+  if (bryter) bryter.checked = app.ratingAktiv;
+  const info = document.getElementById('rating-aktiv-info');
+  if (info) {
+    info.textContent = app.ratingAktiv
+      ? 'Resultatene gir ratingendring når økten avsluttes'
+      : 'Treningsøkt — ingen ratingendring, teller ikke i sesongkåring/Hall of Fame';
+    info.style.color = app.ratingAktiv ? 'var(--muted2)' : 'var(--orange)';
+  }
+}
+window.settRatingAktiv = settRatingAktiv;
+
 // ════════════════════════════════════════════════════════
 // MIX ROTASJONSMODUS
 // ════════════════════════════════════════════════════════

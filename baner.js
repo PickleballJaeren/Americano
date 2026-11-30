@@ -100,6 +100,13 @@ export function oppdaterRundeUI() {
   const mixMerkeEl = document.getElementById('mix-modus-merke');
   if (mixMerkeEl) mixMerkeEl.style.display = erMixEllerKval() ? 'inline-flex' : 'none';
 
+  // «Uten rating»-merke — konkurranse-økt der rating er slått av ved start
+  const utenRating = !erMixEllerKval() && app.ratingAktiv === false;
+  ['uten-rating-merke', 'tilskuer-uten-rating-merke'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.style.display = utenRating ? 'inline-flex' : 'none';
+  });
+
   // Header-tittel og indikator-tekst
   const appName = document.querySelector('#skjerm-baner .app-name');
   if (appName) {

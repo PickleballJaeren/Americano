@@ -228,7 +228,9 @@ function _hentTreningIdSett(klubbId) {
     snap.docs.forEach(d => {
       const t = d.data();
       alle.add(d.id);
-      if (!['mix', 'mix-ab'].includes(t.spillModus)) gyldige.add(d.id);
+      // Gyldige = økter som teller i Hall of Fame og sesongkåring.
+      // Ekskluderer Mix/Mix A/B og konkurranse-økter startet uten rating.
+      if (!['mix', 'mix-ab'].includes(t.spillModus) && t.ratingAktiv !== false) gyldige.add(d.id);
       datoer[d.id] = (t.avsluttetDato ?? t.opprettetDato)?.toMillis?.() ?? 0;
     });
     return { alle, gyldige, datoer };

@@ -55,6 +55,14 @@ export function treningInit(deps) {
   _setSisteDeltakereCache = deps.setSisteDeltakereCache;
 }
 
+/** Konkurranse = verken Mix, Mix A/B eller Opprykk. */
+const erKonkurranseModus = () => !erMix() && !erKval();
+
+/** true når gjeldende økt er en konkurranse-økt UTEN rating. */
+export function erUtenRating() {
+  return erKonkurranseModus() && app.ratingAktiv === false;
+}
+
 /**
  * Henter gjeldende treningsdokument fra Firestore.
  * @returns {Promise<{id, data}>}
@@ -315,6 +323,9 @@ export async function startTrening() {
       spillModus:      app.spillModus,
       scoringsFormat: app.scoringsFormat ?? 'americano',
       klubbId:         _getAktivKlubbId(),
+      // Konkurranse: om økten skal gi ratingendring. Låst fra start — avslutningen
+      // leser verdien fra dokumentet, ikke fra enhetens minne.
+      ...(erKonkurranseModus() ? { ratingAktiv: app.ratingAktiv !== false } : {}),
       ...mixFelter,
     });
 
@@ -349,6 +360,7 @@ export async function startTrening() {
     app.runde             = 1;
     app.maksRunder        = effektivMaksRunder;
     app.er6SpillerFormat  = er6SpillerFormat;
+    app.ratingAktiv       = erKonkurranseModus() ? app.ratingAktiv !== false : true;
 
     sessionStorage.setItem('aktivTreningId',      treningRef.id);
     sessionStorage.setItem('aktivTreningKlubbId', _getAktivKlubbId());
@@ -1152,7 +1164,9 @@ export function visAvsluttModal() {
       if (tekstEl) {
         tekstEl.textContent = erMix()
           ? 'Dette avslutter Mix & Match-økten og beregner sluttrangeringen. Ingen ratingendringer.'
-          : 'Dette beregner sluttrangeringen og oppdaterer alle spilleres rating. Kan ikke angres.';
+          : erUtenRating()
+            ? 'Dette avslutter økten og beregner sluttrangeringen. Økten er uten rating — ingen ratingendringer. Kan ikke angres.'
+            : 'Dette beregner sluttrangeringen og oppdaterer alle spilleres rating. Kan ikke angres.';
       }
       document.getElementById('modal-avslutt').style.display = 'flex';
     }
@@ -1170,7 +1184,12 @@ export async function avsluttTreningUI() {
   try {
     // Lås treningsdokumentet — forhindrer at to admin-er avslutter samtidig
     // Rundekonflikt-sjekk ikke nødvendig her (avslutning er alltid gyldig)
-    await lassTrening(null);
+    const låstData = await lassTrening(null);
+
+    // Rating-valget er låst ved øktstart og leses fra dokumentet (ikke fra
+    // minnet på denne enheten). Eldre økter uten feltet gir rating som før.
+    const ratingAktiv = erKonkurranseModus() && låstData?.ratingAktiv !== false;
+    const ingenRating = !ratingAktiv;
 
     // ── Hent ALLE kamper for hele økten (alle runder) ────
     // Elo beregnes per kamp sekvensielt, så vi trenger alle runder.
@@ -1528,16 +1547,16 @@ export async function avsluttTreningUI() {
       rating: tsMap[s.spillerId]?.ratingVedStart ?? STARTRATING,
     }));
 
-    const eloResultat = (erMix() || erKval()) ? {} : beregnEloForOkt(alleKamper, spillereListe);
+    const eloResultat = ingenRating ? {} : beregnEloForOkt(alleKamper, spillereListe);
 
     app.ratingEndringer = sluttrangering.map(s => {
-      if (erMix() || erKval()) {
+      if (ingenRating) {
         const startRating  = tsMap[s.spillerId]?.ratingVedStart ?? STARTRATING;
         const antallKamper = s.kamper ?? 0;
-        return { ...s, ratingVedStart: startRating, endring: 0, nyRating: startRating, antallKamper };
+        return { ...s, ratingVedStart: startRating, endring: 0, nyRating: startRating, antallKamper, ratingAktiv: false };
       }
       const elo = eloResultat[s.spillerId] ?? { startRating: STARTRATING, nyRating: STARTRATING, endring: 0 };
-      return { ...s, ratingVedStart: elo.startRating, endring: elo.endring, nyRating: elo.nyRating, antallKamper: 0 };
+      return { ...s, ratingVedStart: elo.startRating, endring: elo.endring, nyRating: elo.nyRating, antallKamper: 0, ratingAktiv: true };
     });
 
     // ── Skriv alt til Firestore atomisk ──────────────────────────────────
@@ -1547,8 +1566,8 @@ export async function avsluttTreningUI() {
     app.ratingEndringer.forEach(r => {
       if (!r.spillerId) return;
 
-      // Konkurranse: oppdater spillerens rating i databasen
-      if (!erMix() && !erKval()) {
+      // Konkurranse med rating: oppdater spillerens rating i databasen
+      if (!ingenRating) {
         batch.update(doc(db, SAM.SPILLERE, r.spillerId), { rating: r.nyRating });
       }
 
@@ -1564,6 +1583,7 @@ export async function avsluttTreningUI() {
         ratingEndring: r.endring,
         dato:          serverTimestamp(),
         spillModus:    app.spillModus,
+        ratingAktiv:   !ingenRating,
         totalPoeng:    r.for          ?? 0,
         antallKamper:  r.antallKamper ?? 0,
         seire:         r.seire        ?? 0,
@@ -1571,8 +1591,8 @@ export async function avsluttTreningUI() {
         ...(erKval() && r.kvalGruppe ? { kvalGruppe: r.kvalGruppe } : {}),
       });
 
-      // Konkurranse: lagre i ratinghistorikk (brukes i profilgraf)
-      if (!erMix() && !erKval()) {
+      // Konkurranse med rating: lagre i ratinghistorikk (brukes i profilgraf)
+      if (!ingenRating) {
         batch.set(doc(collection(db, SAM.HISTORIKK)), {
           spillerId:   r.spillerId,
           treningId:   app.treningId,
@@ -1638,6 +1658,8 @@ export function nyTrening() {
   if (typeof settSpillModus === 'function') settSpillModus('konkurranse');
   else app.spillModus = 'konkurranse';
   app.scoringsFormat   = 'americano';
+  if (typeof window.settRatingAktiv === 'function') window.settRatingAktiv(true);
+  else app.ratingAktiv = true;
   app.ekskluderteIds.clear();
   _setKampStatusCache({});
   // erAdmin nullstilles IKKE her — PIN gjelder fra opprettelse til avslutning av økt
@@ -1731,6 +1753,7 @@ export async function gjenopprettTrening(treningId) {
   app.er6SpillerFormat  = data.er6SpillerFormat ?? false;
   app.spillModus        = data.spillModus       ?? 'konkurranse';
   app.scoringsFormat    = data.scoringsFormat   ?? 'americano';
+  app.ratingAktiv       = data.ratingAktiv !== false;   // eldre økter: med rating
   app.ekskluderteIds    = new Set(data.ekskluderteIds ?? []);
   // Mix A/B — gjenopprett gruppefordeling og bane-split
   if (app.spillModus === 'mix-ab') {

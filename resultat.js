@@ -812,6 +812,7 @@ export async function visSluttresultat() {
             ratingVedStart:  r.ratingFor,
             endring:         r.ratingEndring,
             spillModus:      r.spillModus,
+            ratingAktiv:     r.ratingAktiv,
             for:             r.totalPoeng    ?? 0,
             antallKamper:    r.antallKamper  ?? 0,
             seire:           r.seire         ?? 0,
@@ -832,11 +833,16 @@ export async function visSluttresultat() {
 
   // Bestem layout: mix-mode, lagret mix-økt, eller konkurranse
   const erKvalData = erKval() || data[0]?.spillModus === 'kvalifisering';
-  const visMixLayout = erMix()
+  // Konkurranse-økt startet uten rating — vises som konkurranse, men uten ratingtall
+  const erUtenRatingData = data[0]?.ratingAktiv === false
+    && !['mix', 'mix-ab', 'kvalifisering'].includes(data[0]?.spillModus);
+  const visMixLayout = !erUtenRatingData && (erMix()
     || data[0]?.spillModus === 'mix'
-    || data.every(s => s.endring === 0 && s.nyRating === s.ratingVedStart);
+    || data.every(s => s.endring === 0 && s.nyRating === s.ratingVedStart));
 
-  if (erKvalData) {
+  if (erUtenRatingData) {
+    visKonkurranseSluttresultat(data, false);
+  } else if (erKvalData) {
     visKvalSluttresultat(data);
   } else if (visMixLayout) {
     visMixSluttresultat(data);
@@ -882,7 +888,7 @@ function visKvalSluttresultat(data) {
     lagKort('🤝 Nedrykkgruppe',  'var(--accent2)', bunnData);
 }
 
-function visKonkurranseSluttresultat(data) {
+function visKonkurranseSluttresultat(data, medRating = true) {
   const mixBanner = document.getElementById('mix-slutt-banner');
   if (mixBanner) mixBanner.style.display = 'none';
 
@@ -890,25 +896,33 @@ function visKonkurranseSluttresultat(data) {
   const sluttSub  = document.getElementById('slutt-hdr-sub');
   const ledLabel  = document.getElementById('slutt-ledertavle-label');
   if (sluttNavn) sluttNavn.textContent = 'Sluttresultat';
-  if (sluttSub)  sluttSub.textContent  = 'Økten er ferdig';
+  if (sluttSub)  sluttSub.textContent  = medRating ? 'Økten er ferdig' : 'Økten er ferdig · uten rating';
   if (ledLabel)  ledLabel.textContent  = '🏆 Ledertavle';
 
   document.getElementById('ledertavle').innerHTML = data.map(s => {
     const ini = lagInitialer(s.navn);
+    // Uten rating: vis seire og poeng i stedet for rating og endring
+    const hoyre = medRating
+      ? `<div style="font-family:'DM Mono',monospace;font-size:15px;color:var(--muted2)">${s.nyRating}</div>
+        <div class="lb-endring ${s.endring >= 0 ? 'pos' : 'neg'}">${s.endring >= 0 ? '+' : ''}${s.endring}</div>`
+      : `<div style="font-family:'DM Mono',monospace;font-size:15px;color:var(--white)">${s.for ?? 0} p</div>
+        <div style="font-size:12px;color:var(--muted2)">${s.seire ?? 0} seire</div>`;
     return `<div class="lb-rad" onclick="apneProfil('${s.spillerId}')">
       <div class="lb-plass${s.sluttPlassering <= 3 ? ' topp3' : ''}">${s.sluttPlassering}</div>
       <div class="lb-avatar">${ini}</div>
       <div class="lb-navn">${s.navn ?? 'Ukjent'}</div>
-      <div style="text-align:right">
-        <div style="font-family:'DM Mono',monospace;font-size:15px;color:var(--muted2)">${s.nyRating}</div>
-        <div class="lb-endring ${s.endring >= 0 ? 'pos' : 'neg'}">${s.endring >= 0 ? '+' : ''}${s.endring}</div>
-      </div>
+      <div style="text-align:right">${hoyre}</div>
     </div>`;
   }).join('');
 
   const ratingEl      = document.getElementById('rating-endringer');
   const ratingSection = [...document.querySelectorAll('.seksjon-etikett')]
     .find(el => el.textContent.includes('Ratingendringer'));
+  if (!medRating) {
+    if (ratingEl)      ratingEl.closest('.kort').style.display = 'none';
+    if (ratingSection) ratingSection.style.display             = 'none';
+    return;
+  }
   if (ratingEl)      ratingEl.closest('.kort').style.display = '';
   if (ratingSection) ratingSection.style.display             = '';
   if (ratingEl) ratingEl.innerHTML = data.map(s => `
