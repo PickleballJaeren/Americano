@@ -680,7 +680,13 @@ function _lagKamp(id, lag1Id, lag2Id, winnerTo, loserTo, runde) {
   };
 }
 
-export function genererABracket(seededeIds, konfig, parOverstyr = null) {
+/**
+ * Genererer A-bracket fra en seedet liste (indeks 0 = seed 1).
+ * For 8 lag: QF1 = seed 1 v 8, QF2 = seed 4 v 5 (→ SF1), QF3 = seed 2 v 7,
+ * QF4 = seed 3 v 6 (→ SF2). Seedingen (standard/trekning/kryss) må derfor
+ * være gjort FØR denne funksjonen kalles — se lagSeedRekkefolgeA().
+ */
+export function genererABracket(seededeIds, konfig) {
   const n      = seededeIds.length;
   const kamper = [];
 
@@ -693,6 +699,13 @@ export function genererABracket(seededeIds, konfig, parOverstyr = null) {
     return kamper;
   }
 
+  // 3 lag: seed 1 har bye rett til finalen, seed 2 og 3 spiller semifinale
+  if (n === 3) {
+    kamper.push(_lagKamp('A_SF1', seededeIds[1], seededeIds[2], 'A_FIN', null, 'Semifinale'));
+    kamper.push(_lagKamp('A_FIN', seededeIds[0], null, null, null, '1. plass'));
+    return kamper;
+  }
+
   if (n <= 4) {
     kamper.push(_lagKamp('A_SF1', seededeIds[0], seededeIds[3] ?? null, 'A_FIN', plasseringPaa ? 'A_BRO' : null, 'Semifinale'));
     kamper.push(_lagKamp('A_SF2', seededeIds[1], seededeIds[2] ?? null, 'A_FIN', plasseringPaa ? 'A_BRO' : null, 'Semifinale'));
@@ -701,19 +714,17 @@ export function genererABracket(seededeIds, konfig, parOverstyr = null) {
     return kamper;
   }
 
-  // 5 lag: seed 1 får bye til SF1, seed 2 vs 5 og seed 3 vs 4 i QF
+  // 5 lag: fire lag skal til semifinale, så seed 1–3 får bye.
+  // Seed 4 og 5 spiller kvartfinale — vinneren møter seed 1 i SF1,
+  // taperen blir nr. 5. Seed 2 og 3 møtes direkte i SF2.
+  // (Tidligere sendte begge kvartfinalene vinneren til SF2, slik at
+  //  SF1 aldri fikk motstander og sluttspillet låste seg.)
   if (n === 5) {
-    kamper.push(_lagKamp('A_QF1', seededeIds[1], seededeIds[4], 'A_SF2', plasseringPaa ? 'A_P5_SF1' : null, 'Kvartfinale'));
-    kamper.push(_lagKamp('A_QF2', seededeIds[2], seededeIds[3], 'A_SF2', plasseringPaa ? 'A_P5_SF1' : null, 'Kvartfinale'));
-    // Seed 1 går direkte til SF1
-    kamper.push(_lagKamp('A_SF1', seededeIds[0], null, 'A_FIN', plasseringPaa ? 'A_BRO' : null, 'Semifinale'));
-    kamper.push(_lagKamp('A_SF2', null, null, 'A_FIN', plasseringPaa ? 'A_BRO' : null, 'Semifinale'));
+    kamper.push(_lagKamp('A_QF1', seededeIds[3], seededeIds[4], 'A_SF1', null, 'Kvartfinale'));
+    kamper.push(_lagKamp('A_SF1', seededeIds[0], null,          'A_FIN', plasseringPaa ? 'A_BRO' : null, 'Semifinale'));
+    kamper.push(_lagKamp('A_SF2', seededeIds[1], seededeIds[2], 'A_FIN', plasseringPaa ? 'A_BRO' : null, 'Semifinale'));
     kamper.push(_lagKamp('A_FIN', null, null, null, null, '1. plass'));
-    if (plasseringPaa) {
-      kamper.push(_lagKamp('A_BRO', null, null, null, null, '3. plass'));
-      kamper.push(_lagKamp('A_P5_SF1', null, null, 'A_P5_FIN', null, 'Plass 5–8'));
-      kamper.push(_lagKamp('A_P5_FIN', null, null, null, null, '5. plass'));
-    }
+    if (plasseringPaa) kamper.push(_lagKamp('A_BRO', null, null, null, null, '3. plass'));
     return kamper;
   }
 
@@ -899,26 +910,107 @@ export function genererBCBracket(lagIds, nivaa, startPlass, konfig = null) {
 // ════════════════════════════════════════════════════════
 // SEEDING
 // ════════════════════════════════════════════════════════
+/**
+ * Lager seed-rekkefølgen for A-sluttspillet (indeks 0 = seed 1), klar til
+ * å sendes rett inn i genererABracket().
+ *
+ *  • STANDARD — puljevinnere først, så toere osv.; innen samme puljeplass
+ *               rangeres lagene på tvers (seire → PD → PF). Ved 8 lag byttes
+ *               motstandere slik at ingen kvartfinale er en puljerepetisjon.
+ *  • TREKNING — puljevinnere trekkes blant seg (seed 1–N), resten trekkes
+ *               blant seg. Samme pulje-sperre i kvartfinalen.
+ *  • KRYSS    — faste kryss-par (A1–B2 osv.). Faller tilbake til STANDARD
+ *               dersom kryss-oppsettet ikke går opp med antall lag.
+ *
+ * @param {string[]} kvalifiserteIds — kval.A
+ * @param {Array}    puljer
+ * @param {string}   modus           — SEEDING_MODUS.*
+ * @param {object}   kval            — resultatet fra kvalifiserTilSluttspill()
+ * @returns {string[]} seed-rekkefølge
+ */
 export function seedALag(kvalifiserteIds, puljer, modus, kval = null) {
-  if (modus === SEEDING_MODUS.TREKNING) return _trekkSeeding(kvalifiserteIds, puljer);
-  if (modus === SEEDING_MODUS.KRYSS)    return _kryssSeeding(kval, puljer);
-  return _standardSeeding(kvalifiserteIds, puljer);
+  const ids = [...(kvalifiserteIds ?? [])];
+  if (modus === SEEDING_MODUS.KRYSS) {
+    const kryss = _kryssSeedRekkefolge(kval, puljer);
+    if (_erGyldigSeedliste(kryss, ids)) return kryss;
+    // Kryss-oppsettet passer ikke antall lag — bruk standard i stedet
+  }
+  if (modus === SEEDING_MODUS.TREKNING) return _trekkSeeding(ids, puljer, kval);
+  return _standardSeeding(ids, puljer, kval);
 }
 
-function _standardSeeding(ids, puljer) {
-  const seeded = [...ids];
-  for (let i = 0; i < 4; i++) {
-    const motstanderIdx = 7 - i;
-    if (_samePulje(seeded[i], seeded[motstanderIdx], puljer)) {
-      for (let j = motstanderIdx - 1; j > i; j--) {
-        if (!_samePulje(seeded[i], seeded[j], puljer)) {
-          [seeded[motstanderIdx], seeded[j]] = [seeded[j], seeded[motstanderIdx]];
-          break;
-        }
+/** true når liste inneholder nøyaktig de samme lagene som ids, uten hull/duplikater. */
+function _erGyldigSeedliste(liste, ids) {
+  if (!Array.isArray(liste) || liste.length !== ids.length) return false;
+  if (liste.some(x => !x)) return false;
+  const sett = new Set(liste);
+  return sett.size === ids.length && ids.every(id => sett.has(id));
+}
+
+/** Sorterer A-kandidatene: puljeplass først, deretter sammenligning på tvers. */
+function _rangerAKandidater(ids, kval) {
+  const meta = (kval?.aMeta ?? []).filter(m => ids.includes(m.lagId));
+  if (meta.length !== ids.length) return [...ids]; // mangler metadata — behold rekkefølgen
+  return [...meta]
+    .sort((a, b) => (a.puljeRang - b.puljeRang) || _sammenlignPaaTvers(a, b))
+    .map(m => m.lagId);
+}
+
+/**
+ * Ved 8 lag: sørg for at ingen kvartfinale er mellom to lag fra samme pulje.
+ * Bytter kun blant de nederste seedene (5–8), slik at toppseedene beholder plass.
+ */
+function _unngaSammePuljeQF(seedet, puljer) {
+  if (seedet.length !== 8) return seedet;
+  const s = [...seedet];
+  const QF = [[0, 7], [3, 4], [1, 6], [2, 5]];
+  for (const [h, b] of QF) {
+    if (!_samePulje(s[h], s[b], puljer)) continue;
+    // Velg byttet som flytter seedene minst (nærmeste seed-nummer først),
+    // slik at toppseedet fortsatt møter et av de svakeste lagene.
+    const kandidater = QF.filter(([, b2]) => b2 !== b)
+      .sort((x, y) => Math.abs(x[1] - b) - Math.abs(y[1] - b));
+    for (const [h2, b2] of kandidater) {
+      if (!_samePulje(s[h], s[b2], puljer) && !_samePulje(s[h2], s[b], puljer)) {
+        [s[b], s[b2]] = [s[b2], s[b]];
+        break;
       }
     }
   }
-  return seeded;
+  return s;
+}
+
+function _standardSeeding(ids, puljer, kval) {
+  return _unngaSammePuljeQF(_rangerAKandidater(ids, kval), puljer);
+}
+
+function _trekkSeeding(ids, puljer, kval) {
+  const meta = kval?.aMeta ?? [];
+  // Puljevinner = puljeRang 1 i den faktiske tabellen (ikke første lag i pulje.lagIds,
+  // som bare er rekkefølgen lagene ble fordelt i)
+  const vinnerSett = new Set(meta.filter(m => m.puljeRang === 1).map(m => m.lagId));
+  const vinnere = ids.filter(id => vinnerSett.has(id));
+  const resten  = ids.filter(id => !vinnerSett.has(id));
+  return _unngaSammePuljeQF([...blandArray(vinnere), ...blandArray(resten)], puljer);
+}
+
+/**
+ * Kryss-seeding som seed-rekkefølge.
+ * 2 puljer: _kryssSeeding2Puljer gir allerede seed-rekkefølge (A1, B1, A2, B2 …).
+ * 3/4 puljer: gir kvartfinalepar [QF1h, QF1b, QF2h, QF2b, …] der QF1 og QF2
+ * møtes i SF1 — disse oversettes til seed-posisjonene genererABracket bruker.
+ */
+function _kryssSeedRekkefolge(kval, puljer) {
+  if (!kval) return null;
+  const res = _kryssSeeding(kval, puljer);
+  if (kval.antallPuljer === 2) return res;
+  if (!Array.isArray(res) || res.length !== 8) return null;
+  const s = new Array(8);
+  s[0] = res[0]; s[7] = res[1];   // QF1 (→ SF1)
+  s[3] = res[2]; s[4] = res[3];   // QF2 (→ SF1)
+  s[1] = res[4]; s[6] = res[5];   // QF3 (→ SF2)
+  s[2] = res[6]; s[5] = res[7];   // QF4 (→ SF2)
+  return s;
 }
 
 function _kryssSeeding(kval, puljer) {
@@ -1045,7 +1137,10 @@ function _kryssSeeding3Puljer(meta, puljer) {
   const restNr2 = andrePlass.filter(n => !brukte.has(n.lagId));
   if (restNr2[0] && restNr2[1]) qfPar.push([restNr2[0].lagId, restNr2[1].lagId]);
 
-  const par = qfPar.flat();
+  // QF1 og QF2 møtes i SF1. Plasser 2v2-paret sammen med den første
+  // puljevinneren, slik at to av de tre vinnerne havner i hver sin halvdel.
+  const ordnet = qfPar.length === 4 ? [qfPar[0], qfPar[3], qfPar[1], qfPar[2]] : qfPar;
+  const par = ordnet.flat();
   while (par.length < 8) par.push(null);
   return par;
 }
@@ -1092,40 +1187,11 @@ function _justerSammePulje(par, puljer) {
   return par;
 }
 
-function _trekkSeeding(ids, puljer) {
-  const vinnere = ids.filter(id => _erPuljeVinner(id, puljer));
-  const resten  = ids.filter(id => !_erPuljeVinner(id, puljer));
-  return [
-    ..._trekkMedRestriksjon(blandArray(vinnere), puljer),
-    ..._trekkMedRestriksjon(blandArray(resten),  puljer),
-  ];
-}
-
-function _trekkMedRestriksjon(lagIds, puljer) {
-  const resultat = [...lagIds];
-  for (let forsok = 0; forsok < 20; forsok++) {
-    let ok = true;
-    for (let i = 0; i < resultat.length - 1; i++) {
-      if (_samePulje(resultat[i], resultat[i+1], puljer)) {
-        ok = false;
-        const j = Math.floor(Math.random() * resultat.length);
-        [resultat[i+1], resultat[j]] = [resultat[j], resultat[i+1]];
-      }
-    }
-    if (ok) break;
-  }
-  return resultat;
-}
-
 function _samePulje(id1, id2, puljer) {
   for (const p of (puljer ?? [])) {
     if (p.lagIds.includes(id1) && p.lagIds.includes(id2)) return true;
   }
   return false;
-}
-
-function _erPuljeVinner(lagId, puljer) {
-  return puljer?.some(p => p.lagIds[0] === lagId) ?? false;
 }
 
 // ════════════════════════════════════════════════════════
@@ -1158,12 +1224,34 @@ export function beregnEndeligRangering(turnering) {
     const a = sluttspill.A.kamper;
     _hentVinnerFraKamp(a, 'A_FIN',     1,  lagMap, plasseringer);
     _hentTaperFraKamp( a, 'A_FIN',     2,  lagMap, plasseringer);
-    _hentVinnerFraKamp(a, 'A_BRO',     3,  lagMap, plasseringer);
-    _hentTaperFraKamp( a, 'A_BRO',     4,  lagMap, plasseringer);
-    _hentVinnerFraKamp(a, 'A_P5_FIN',  5,  lagMap, plasseringer);
-    _hentTaperFraKamp( a, 'A_P5_FIN',  6,  lagMap, plasseringer);
-    _hentVinnerFraKamp(a, 'A_P7_FIN',  7,  lagMap, plasseringer);
-    _hentTaperFraKamp( a, 'A_P7_FIN',  8,  lagMap, plasseringer);
+    const harABro   = a.some(k => k.id === 'A_BRO');
+    const harAP5Fin = a.some(k => k.id === 'A_P5_FIN');
+    const harAP7Fin = a.some(k => k.id === 'A_P7_FIN');
+    const harAP5Sf1 = a.some(k => k.id === 'A_P5_SF1');
+    const harAP5Sf2 = a.some(k => k.id === 'A_P5_SF2');
+
+    if (harABro) {
+      _hentVinnerFraKamp(a, 'A_BRO', 3, lagMap, plasseringer);
+      _hentTaperFraKamp( a, 'A_BRO', 4, lagMap, plasseringer);
+    } else {
+      // Uten bronsefinale: semifinaletaperne deler 3.–4. plass i rekkefølge
+      _hentTapereFraRunde(a, ['A_SF1', 'A_SF2'], 3, lagMap, plasseringer);
+    }
+
+    if (harAP5Fin) {
+      _hentVinnerFraKamp(a, 'A_P5_FIN', 5, lagMap, plasseringer);
+      _hentTaperFraKamp( a, 'A_P5_FIN', 6, lagMap, plasseringer);
+      if (harAP7Fin) {
+        _hentVinnerFraKamp(a, 'A_P7_FIN', 7, lagMap, plasseringer);
+        _hentTaperFraKamp( a, 'A_P7_FIN', 8, lagMap, plasseringer);
+      } else if (harAP5Sf1 && !harAP5Sf2) {
+        // 7 lag: taperen av «Plass 5–6»-semien blir nr. 7
+        _hentTaperFraKamp(a, 'A_P5_SF1', 7, lagMap, plasseringer);
+      }
+    } else {
+      // Ingen plasseringskamper (eller 5 lag): kvartfinaletaperne fra 5. plass
+      _hentTapereFraRunde(a, ['A_QF1', 'A_QF2', 'A_QF3', 'A_QF4'], 5, lagMap, plasseringer);
+    }
   }
 
   if (sluttspill?.B?.kamper?.length) {

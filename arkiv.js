@@ -2,7 +2,7 @@
 // arkiv.js — historikk og sletting av økter
 // ════════════════════════════════════════════════════════
 import {
-  db, SAM,
+  db, SAM, STARTRATING,
   collection, doc, getDoc, getDocs,
   query, where, orderBy, limit,
   writeBatch, serverTimestamp,

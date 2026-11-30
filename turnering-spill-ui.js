@@ -18,6 +18,7 @@ import {
   registrerPuljeresultat,
   lagreLagspillFremgang,
   registrerWalkover,
+  registrerSluttspillWalkover,
   flyttLag,
   beregnPuljetabell,
   kvalifiserTilSluttspill,
@@ -282,16 +283,27 @@ let _tMaxPoeng     = 15;
 let _lagspillDelspill = null; // [{par, navn1, navn2}, ...] — kun satt når _modalFormat.type === 'lagspill'
 let _lagspillByttMixed = false; // true = A1+B2/A2+B1 spiller sammen i stedet for A1+B1/A2+B2
 let _lagspillAutolagreAktiv = false; // true = lagre delvis fremgang automatisk i bakgrunnen
+let _lagspillEndret = new Set();     // delspill-indekser endret i denne modal-økten (kun disse autolagres)
 
 // ════════════════════════════════════════════════════════
 // ÅPNE / LUKK
 // ════════════════════════════════════════════════════════
-window.apneResultatModal = function(puljeEllerNivaa, kampId, lag1Id, lag2Id, erSluttspill = false) {
+window.apneResultatModal = async function(puljeEllerNivaa, kampId, lag1Id, lag2Id, erSluttspill = false) {
+  // Avbryt eventuell ventende autolagring fra forrige kamp før state byttes
+  await _lagspillFlushAutolagre();
+
   _modalPuljeId = erSluttspill ? null : puljeEllerNivaa;
   _modalNivaa   = erSluttspill ? puljeEllerNivaa : null;
   _modalKampId  = kampId;
   _modalLag1Id  = lag1Id;
   _modalLag2Id  = lag2Id;
+  _lagspillEndret = new Set();
+
+  // Lagspill: delspill kan være registrert fra en annen enhet siden vi sist
+  // hentet turneringen — hent ferske data så de vises (og ikke overskrives).
+  if (!erSluttspill && app.aktivTurnering?.konfig?.spillformat === 'lagspill') {
+    try { app.aktivTurnering = await hentTurnering(getAktivTurneringId()); } catch (_) {}
+  }
 
   const t      = app.aktivTurnering;
   const lagMap = Object.fromEntries((t?.lag ?? []).map(l => [l.id, l]));
@@ -374,6 +386,20 @@ window.apneResultatModal = function(puljeEllerNivaa, kampId, lag1Id, lag2Id, erS
   if (erLagspill) {
     const forsteTomme = _games.slice(0, 4).findIndex(g => !g || g.l1 == null || g.l2 == null);
     _aktivGame = forsteTomme === -1 ? 0 : forsteTomme;
+  }
+
+  // Walkover-knapper — kun for kamper som ikke er ferdigspilt
+  const woRad = document.getElementById('t-walkover-rad');
+  if (woRad) {
+    const kampData = erSluttspill
+      ? t?.sluttspill?.[puljeEllerNivaa]?.kamper?.find(k => k.id === kampId)
+      : t?.puljer?.find(p => p.id === puljeEllerNivaa)?.kamper?.find(k => k.id === kampId);
+    const visWo = !!(lag1Id && lag2Id && !kampData?.ferdig);
+    woRad.style.display = visWo ? 'block' : 'none';
+    const wo1 = document.getElementById('t-wo-lag1');
+    const wo2 = document.getElementById('t-wo-lag2');
+    if (wo1) wo1.textContent = lagMap[lag1Id]?.navn ?? 'Lag 1';
+    if (wo2) wo2.textContent = lagMap[lag2Id]?.navn ?? 'Lag 2';
   }
 
   document.getElementById('modal-resultat').style.display = 'flex';
@@ -559,6 +585,14 @@ window.tByttMixedPar = function() {
   const t = app.aktivTurnering;
   const lagMap = Object.fromEntries((t?.lag ?? []).map(l => [l.id, l]));
   _lagspillDelspill = genererLagspillDelspill(lagMap[_modalLag1Id], lagMap[_modalLag2Id], _lagspillByttMixed);
+  // Allerede registrerte mixed-delspill får ny par-etikett, slik at valget huskes
+  [2, 3].forEach(i => {
+    if (_games[i]) {
+      _games[i] = { ..._games[i], par: _lagspillDelspill[i]?.par ?? null };
+      _lagspillEndret.add(i);
+    }
+  });
+  if (_lagspillEndret.size) _lagspillAutolagre();
   _tOppdaterModalUI();
 };
 
@@ -568,12 +602,18 @@ window.tByttMixedPar = function() {
 let _lagspillAutolagreTimer = null;
 
 async function _lagspillFlushAutolagre() {
-  if (!_lagspillAutolagreAktiv || !_modalPuljeId || !_modalKampId) return;
   clearTimeout(_lagspillAutolagreTimer);
-  const snapshot = _games.map(g => g ? { ...g } : null);
+  if (!_lagspillAutolagreAktiv || !_modalPuljeId || !_modalKampId) return;
+  if (!_lagspillEndret.size) return;
+  // Send kun delspillene DENNE enheten har endret — de flettes inn på serveren,
+  // så delspill registrert samtidig fra andre enheter ikke overskrives.
+  const endringer = {};
+  for (const i of _lagspillEndret) endringer[i] = _games[i] ? { ..._games[i] } : null;
+  const sendt = new Set(_lagspillEndret);
   const turneringId = getAktivTurneringId();
   try {
-    await lagreLagspillFremgang(turneringId, _modalPuljeId, _modalKampId, snapshot);
+    await lagreLagspillFremgang(turneringId, _modalPuljeId, _modalKampId, endringer);
+    sendt.forEach(i => _lagspillEndret.delete(i));
     // Viktig: oppdater den lokale kopien av turneringen, ellers vil apneResultatModal
     // lese utdaterte data (uten det nettopp lagrede delspillet) neste gang en kamp åpnes.
     const oppdatert = await hentTurnering(turneringId);
@@ -697,6 +737,11 @@ window.tVelgPoeng = function(verdi) {
       }
       document.getElementById('modal-resultat-feil').textContent = '';
 
+      // Merk delspillet med hvilket par som spilte det (A1A2, A1B2 …) slik at
+      // mixed-parringen huskes neste gang kampen åpnes
+      _games[_aktivGame].par = erDreambreaker ? 'DB' : (_lagspillDelspill?.[_aktivGame]?.par ?? null);
+      _lagspillEndret.add(_aktivGame);
+
       // Autolagre delvis fremgang i bakgrunnen — slik at man kan lukke kampen
       // og fortsette på en annen kamp uten å miste det som allerede er registrert.
       _lagspillAutolagre();
@@ -751,7 +796,7 @@ window.bekreftResultat = async function() {
       feilEl.textContent = 'Kampen er ikke avgjort ennå.';
       return;
     }
-    games = _games.filter(Boolean).map(g => ({ l1: g.l1, l2: g.l2 }));
+    games = _games.filter(Boolean).map(g => ({ par: g.par ?? null, l1: g.l1, l2: g.l2 }));
     lag1Poeng = stilling.lag1Seire;
     lag2Poeng = stilling.lag2Seire;
   } else if (erB3) {
@@ -779,6 +824,14 @@ window.bekreftResultat = async function() {
   if (lagreBtn) lagreBtn.disabled = true;
   feilEl.textContent = '';
 
+  // Stopp autolagringen FØR den endelige lagringen starter. Ellers kan en
+  // ventende autolagring (400 ms) fyre midt i lagringen og skrive
+  // ferdig:false over resultatet. (Serveren ignorerer i tillegg autolagring
+  // av kamper som allerede er ferdige.)
+  const autolagreVar = _lagspillAutolagreAktiv;
+  clearTimeout(_lagspillAutolagreTimer);
+  _lagspillAutolagreAktiv = false;
+
   try {
     const id = getAktivTurneringId();
     const t  = app.aktivTurnering;
@@ -789,35 +842,58 @@ window.bekreftResultat = async function() {
       visBracket(app.aktivTurnering);
     } else {
       await registrerPuljeresultat(id, _modalPuljeId, _modalKampId, lag1Poeng, lag2Poeng, games);
-      // Kampen er nå endelig registrert (ferdig:true) — slå av autolagring FØR
-      // lukkResultatModal() kaller _lagspillFlushAutolagre(), ellers skriver den
-      // overflødige lukke-flushen ferdig:false over det vi nettopp lagret.
-      _lagspillAutolagreAktiv = false;
       const oppdatert = await hentTurnering(id);
       app.aktivTurnering = oppdatert;
       lukkResultatModal();
       visPulje(oppdatert);
     }
   } catch (e) {
+    // Lagringen feilet — modalen er fortsatt åpen, så slå autolagring på igjen
+    _lagspillAutolagreAktiv = autolagreVar;
     feilEl.textContent = e?.message ?? 'Feil ved lagring.';
   } finally {
     if (lagreBtn) lagreBtn.disabled = false;
   }
 };
 
-window.registrerWalkoverUI = async function() {
+/**
+ * Walkover — `vinnerLag` er 1 eller 2 (laget som tildeles seieren).
+ * Virker både i puljespill og sluttspill. Resultatet tilpasses kampformatet
+ * (f.eks. 11–0, 15–0, 2–0 i best av 3, 3–0 i Lagspill).
+ */
+window.registrerWalkoverUI = function(vinnerLag) {
   if (!_modalKampId || (!_modalPuljeId && !_modalNivaa)) return;
-  krevAdminTurnering('Walkover', 'Bekreft walkover — motstanderen tildeles seier.', async () => {
+  const puljeId  = _modalPuljeId;
+  const nivaa    = _modalNivaa;
+  const kampId   = _modalKampId;
+  const vinnerId = vinnerLag === 1 ? _modalLag1Id : _modalLag2Id;
+  if (!vinnerId) return;
+  const lagMap   = Object.fromEntries((app.aktivTurnering?.lag ?? []).map(l => [l.id, l]));
+  const navn     = lagMap[vinnerId]?.navn ?? 'Laget';
+
+  // Lukk resultatmodalen først (PIN-dialogen ligger ellers bak den),
+  // uten å autolagre delvise Lagspill-delspill.
+  clearTimeout(_lagspillAutolagreTimer);
+  _lagspillAutolagreAktiv = false;
+  lukkResultatModal();
+
+  krevAdminTurnering('Walkover', `Bekreft walkover — ${navn} tildeles seieren.`, async () => {
     try {
       const id = getAktivTurneringId();
-      await registrerWalkover(id, _modalPuljeId, _modalKampId, _modalLag2Id);
-      _lagspillAutolagreAktiv = false;
-      const oppdatert = await hentTurnering(id);
-      app.aktivTurnering = oppdatert;
-      lukkResultatModal();
-      visPulje(oppdatert);
+      if (nivaa) {
+        await registrerSluttspillWalkover(id, nivaa, kampId, vinnerId);
+        const oppdatert = await hentTurnering(id);
+        app.aktivTurnering = oppdatert;
+        visBracket(oppdatert);
+      } else {
+        await registrerWalkover(id, puljeId, kampId, vinnerId);
+        const oppdatert = await hentTurnering(id);
+        app.aktivTurnering = oppdatert;
+        visPulje(oppdatert);
+      }
+      visMelding(`Walkover registrert — ${navn} vinner.`);
     } catch (e) {
-      visMelding(e?.message ?? 'Feil.', 'feil');
+      visMelding(e?.message ?? 'Feil ved walkover.', 'feil');
     }
   });
 };
@@ -977,6 +1053,9 @@ window.apneFlyttLagModal = function(lagId, fraPuljeId) {
         <div class="modal-tekst" style="font-size:16px;margin-bottom:16px">
           Flytt <strong>${escHtml(lagNavn)}</strong> til:
         </div>
+        ${t?.status === T_STATUS.GROUP_PLAY ? `<div style="font-size:13px;color:var(--orange);margin:-8px 0 14px">
+          Resultater mellom de andre lagene beholdes. Lagets allerede spilte kamper i nåværende pulje fjernes.
+        </div>` : ''}
         <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:20px">
           ${andrePuljer.map(p => `
             <button class="knapp knapp-omriss" style="text-align:left;font-size:16px"
@@ -999,11 +1078,14 @@ window.bekreftFlyttLag = async function(tilPuljeId, tilPuljeNavn) {
   lukkFlyttLagModal();
   const id = getAktivTurneringId();
   try {
-    await flyttLag(id, _flyttLagId, tilPuljeId);
+    const res = await flyttLag(id, _flyttLagId, tilPuljeId);
     const oppdatert = await hentTurnering(id);
     app.aktivTurnering = oppdatert;
     visPulje(oppdatert);
-    visMelding(`Lag flyttet til ${tilPuljeNavn} — kamper regenerert.`);
+    const slettet = res?.slettedeResultater ?? 0;
+    visMelding(slettet > 0
+      ? `Lag flyttet til ${tilPuljeNavn}. ${slettet} spilt${slettet === 1 ? '' : 'e'} kamp${slettet === 1 ? '' : 'er'} fra gammel pulje ble fjernet.`
+      : `Lag flyttet til ${tilPuljeNavn}. Nye kamper lagt til.`);
   } catch (e) {
     visMelding(e?.message ?? 'Feil ved flytting av lag.', 'feil');
   }

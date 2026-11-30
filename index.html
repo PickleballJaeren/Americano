@@ -1711,6 +1711,16 @@
     </div>
 
     <div id="modal-resultat-feil" style="color:var(--red2);font-size:14px;min-height:18px;margin-bottom:10px;text-align:center"></div>
+
+    <!-- Walkover — velg hvilket lag som tildeles seieren (krever PIN) -->
+    <div id="t-walkover-rad" style="display:none;margin-bottom:12px;text-align:center">
+      <div style="font-size:12px;color:var(--muted2);margin-bottom:6px;text-transform:uppercase;letter-spacing:1px">Walkover — vinner:</div>
+      <div style="display:flex;gap:8px">
+        <button id="t-wo-lag1" class="knapp knapp-omriss knapp-liten" style="flex:1;font-family:'DM Sans',sans-serif;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" onclick="registrerWalkoverUI(1)">Lag 1</button>
+        <button id="t-wo-lag2" class="knapp knapp-omriss knapp-liten" style="flex:1;font-family:'DM Sans',sans-serif;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" onclick="registrerWalkoverUI(2)">Lag 2</button>
+      </div>
+    </div>
+
     <div class="modal-knapper">
       <button class="knapp knapp-omriss" style="flex:1" onclick="lukkResultatModal()">Avbryt</button>
       <button class="knapp knapp-gronn" style="flex:2;font-family:'Bebas Neue',cursive;font-size:22px;letter-spacing:1px"
