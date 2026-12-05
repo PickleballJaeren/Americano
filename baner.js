@@ -2682,6 +2682,18 @@ export function apneAvsluttRundeModal() {
 }
 window.apneAvsluttRundeModal = apneAvsluttRundeModal;
 
+/** Venter (maks `maksMs`) til kampStatusCache viser at alle skrevne kamper er avbrutt. */
+async function _ventPaaKampLytter(skrevne, maksMs) {
+  const start = Date.now();
+  const erMottatt = () => skrevne.every(({ nokkel, droppes }) => {
+    const k = kampStatusCache[nokkel];
+    return k?.avbrutt === true && (droppes || k?.ferdig === true);
+  });
+  while (!erMottatt() && Date.now() - start < maksMs) {
+    await new Promise(r => setTimeout(r, 150));
+  }
+}
+
 export function lukkAvsluttRundeModal() {
   const modal = document.getElementById('modal-avslutt-runde');
   if (modal) modal.style.display = 'none';
@@ -2736,7 +2748,9 @@ export async function bekreftAvsluttRunde() {
     snap.docs.forEach(d => { const k = d.data(); idMap[`${k.baneNr}_${k.kampNr}`] = d.id; });
 
     let hoppetOver = 0;
+    let skrevne = [];   // [{ nokkel, droppes }] — kamper som faktisk ble oppdatert
     await runTransaction(db, async (tx) => {
+      skrevne = [];     // transaksjonen kan kjøres flere ganger — nullstill
       const tRef  = doc(db, SAM.TRENINGER, app.treningId);
       const tSnap = await tx.get(tRef);
       if (!tSnap.exists()) throw new Error('Økt ikke funnet.');
@@ -2760,6 +2774,7 @@ export async function bekreftAvsluttRunde() {
         if (!ks?.exists()) { hoppetOver++; return; }
         // Kampen ble fullført på en annen enhet i mellomtiden — ikke overskriv
         if (_erKampFerdig(ks.data())) { hoppetOver++; return; }
+        skrevne.push({ nokkel: `bane${v.baneNr}_${v.kampNr}`, droppes: v.droppes });
         if (v.droppes) {
           tx.update(refs[i], { avbrutt: true });
           return;
@@ -2777,13 +2792,19 @@ export async function bekreftAvsluttRunde() {
       });
     });
 
+    // Vent til kamp-lytteren har mottatt de nye dataene (transaksjoner
+    // oppdaterer ikke den lokale cachen før serveren bekrefter). Ellers kan
+    // runderesultatet — og opp/ned til neste runde — beregnes uten de
+    // avbrutte kampene. Tilskuere får samme data før adminSkjerm endres.
+    await _ventPaaKampLytter(skrevne, 4000);
+
     lukkAvsluttRundeModal();
     window.b3LukkModal?.();
     visMelding(hoppetOver
       ? `Runden er avsluttet (${hoppetOver} kamp${hoppetOver === 1 ? '' : 'er'} var allerede ferdig).`
       : 'Runden er avsluttet.');
-    // Kamp-lytteren oppdaterer cachen; resultatet hentes uansett ferskt fra Firestore
-    await window.visRundeResultat?.();
+    // Resultatet hentes direkte fra Firestore (ikke fra lytteren) for sikkerhets skyld
+    await window.visRundeResultat?.({ fersk: true });
   } catch (e) {
     console.error('[bekreftAvsluttRunde]', e);
     feilEl.textContent = e?.message ?? 'Lagring feilet.';

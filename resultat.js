@@ -21,8 +21,11 @@ import { getAlleOktKamper, getRundeKamperFraLytter } from './lyttere.js';
  * allerede de samme dokumentene; en egen getDocs ville lest alle på nytt
  * (per enhet, per runde).
  */
-function _hentKamperForResultat(helOkt) {
-  const fraLytter = helOkt ? getAlleOktKamper() : getRundeKamperFraLytter();
+function _hentKamperForResultat(helOkt, fersk = false) {
+  // fersk = true: hopp over lytter-dataene og les direkte fra Firestore.
+  // Brukes etter «Avslutt runde nå», der kampene nettopp er skrevet i en
+  // transaksjon — lytteren får dem først når serveren har sendt dem tilbake.
+  const fraLytter = fersk ? null : (helOkt ? getAlleOktKamper() : getRundeKamperFraLytter());
   if (fraLytter) return Promise.resolve({ docs: fraLytter, fraLytter: true });
   const spørring = helOkt
     ? query(collection(db, SAM.KAMPER), where('treningId', '==', app.treningId))
@@ -126,7 +129,8 @@ function sorterRangering(stats) {
     .map((s, i) => ({ ...s, baneRang: i + 1 }));
 }
 
-export async function visRundeResultat() {
+export async function visRundeResultat(opts = {}) {
+  const fersk = opts?.fersk === true;
   document.getElementById('modal-neste').style.display = 'none';
   const erSiste = false; // ingen fast maksimumsgrense — admin avslutter manuelt
 
@@ -138,7 +142,7 @@ export async function visRundeResultat() {
   let kamperFraDB = Object.values(getKampStatusCache());
   try {
     const kampSpørring = (db && app.treningId)
-      ? _hentKamperForResultat(erMix() || erKval())
+      ? _hentKamperForResultat(erMix() || erKval(), fersk)
       : Promise.resolve(null);
 
     const skjermOppdatering = (db && app.treningId && getErAdmin())
