@@ -9,7 +9,7 @@ import {
 import { app, erMix, erKval } from './state.js';
 import { getParter, erSingelBane } from './rotasjon.js';
 import { PARTER_6_SINGEL, PARTER_6_DOBBEL } from './firebase.js';
-import { visFBFeil } from './ui.js';
+import { visFBFeil, visMelding } from './ui.js';
 import { getKampStatusCache } from './baner.js';
 
 // ── Avhengighet injisert fra app.js via poengInit() ──────────────────────────
@@ -117,6 +117,19 @@ async function hentKampDokId(baneNr, kampNr) {
 export async function autolagreKamp(i, l1, l2) {
   if (!db || !app.treningId) return;
 
+  // Runde-vakt: poengskjermen ble åpnet i en runde som nå er avsluttet
+  // (f.eks. via «Avslutt runde nå»). Uten denne sjekken ville kampen blitt
+  // funnet med app.runde (den NYE runden) og poengene skrevet inn der.
+  const skjerm = document.getElementById('poeng-kamper');
+  const skjermRunde     = skjerm?.dataset?.runde;
+  const skjermTreningId = skjerm?.dataset?.treningid;
+  if ((skjermRunde && Number(skjermRunde) !== app.runde) ||
+      (skjermTreningId && skjermTreningId !== app.treningId)) {
+    settKampStatus(i, 'feil-status', '✗ Runden er avsluttet');
+    visMelding('Runden er allerede avsluttet — poengene ble ikke lagret.', 'advarsel');
+    return;
+  }
+
   const baneNr = app.aktivBane;
   const bane   = (app.baneOversikt ?? []).find(b => b.baneNr === baneNr);
   const erSingelLagre  = erSingelBane(bane);
@@ -143,6 +156,8 @@ export async function autolagreKamp(i, l1, l2) {
     if (!kampId) { settKampStatus(i, 'feil-status', '✗ Fant ikke kamp'); return; }
 
     const oppdatering = { lag1Poeng: l1, lag2Poeng: l2, ferdig: true, dato: serverTimestamp() };
+    // Fullt resultat registrert på en kamp admin hadde avsluttet — ikke lenger avbrutt
+    if (getKampStatusCache()[`bane${baneNr}_${par.nr}`]?.avbrutt === true) oppdatering.avbrutt = false;
     if (!erSingelLagre && par.hviler != null && bane?.spillere?.[par.hviler]) {
       oppdatering.hvilerPoeng = Math.ceil((l1 + l2) / 2);
     }

@@ -104,6 +104,11 @@ export function renderKampRadDetalj(kamp) {
        </div>`
     : '';
 
+  // Kamp avsluttet av admin via «Avslutt runde nå» — stillingen da runden ble avsluttet
+  const avbruttHTML = kamp.avbrutt === true
+    ? `<div style="font-size:13px;color:var(--orange);margin-top:4px">⏱ Avbrutt — stilling da runden ble avsluttet</div>`
+    : '';
+
   return `<div class="kamp-rad" style="padding:10px 16px">
     <div class="kamp-nummer" style="font-size:13px">K${kamp.kampNr}</div>
     <div style="flex:1;min-width:0">
@@ -111,6 +116,7 @@ export function renderKampRadDetalj(kamp) {
       <div style="font-size:13px;color:var(--muted);margin:2px 0">mot</div>
       <div class="kamp-lag-${l2Vant ? 'vinner' : 'taper'}" style="font-size:15px">${l2Navn}</div>
       ${hvilerHTML}
+      ${avbruttHTML}
     </div>
     <div class="poeng-kolonne" style="font-size:20px;font-weight:700;flex-shrink:0">
       ${kamp.lag1Poeng}–${kamp.lag2Poeng}

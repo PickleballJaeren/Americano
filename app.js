@@ -59,7 +59,7 @@ import {
   setKampStatusCache, getKampStatusCache,
   oppdaterRundeUI, visBanerDebounced, oppdaterKampStatus, visBaner,
   apnePoenginput, navigerBane, oppdaterPoengNav,
-  visDeltakerModal, oppdaterMixRedigerKnapp,
+  visDeltakerModal, oppdaterMixRedigerKnapp, erAlleBanerFerdig,
 } from './baner.js';
 import {
   poengInit,
@@ -570,6 +570,10 @@ function apneAdminMeny() {
   if (redigerBaner)   redigerBaner.style.display   = (!erMixAdmin && !erKvalAdmin) ? 'flex' : 'none';
   if (redigerOppsett) redigerOppsett.style.display  = (erMixAdmin || erKvalAdmin)  ? 'flex' : 'none';
   if (redigerKamper)  redigerKamper.style.display   = (erMixAdmin || erKvalAdmin)  ? 'flex' : 'none';
+  // «Avslutt runde nå» — kun konkurransemodus, og kun når noe gjenstår
+  const avsluttRundeKnapp = document.getElementById('admin-meny-avslutt-runde');
+  if (avsluttRundeKnapp) avsluttRundeKnapp.style.display =
+    (!erMix() && !erKval() && app.treningId && !erAlleBanerFerdig()) ? 'flex' : 'none';
   const sluttfaseKnapp = document.getElementById('admin-meny-sluttfase');
   if (sluttfaseKnapp) sluttfaseKnapp.style.display =
     (erKvalAdmin && app.kvalFase === 'innledning') ? 'flex' : 'none';

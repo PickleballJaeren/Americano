@@ -55,10 +55,13 @@ function beregnSpillerstatistikk(spillere, kamper) {
   const harDobbelKamp6 = app.er6SpillerFormat && !erSingelBaneStats && antall === 4;
   const parter = (erSingelBaneStats || harSingelKamp) ? PARTER_6_SINGEL : (harDobbelKamp6 ? PARTER_6_DOBBEL : getParter(antall));
   return spillere.map((spiller, si) => {
-    let seire = 0, for_ = 0, imot = 0;
+    let seire = 0, for_ = 0, imot = 0, spilteKamper = 0;
     parter.forEach(par => {
       const k = (kamper ?? []).find(k => k?.kampNr === par.nr);
-      if (!k || k.lag1Poeng == null || k.lag2Poeng == null) return;
+      // Kun ferdige kamper teller. «Best av 3» autolagrer games-stillingen
+      // (f.eks. 1–0) med ferdig:false mens kampen pågår — den skal ikke telle
+      // som seier før den er bekreftet (eller avsluttet av admin).
+      if (!k || k.ferdig !== true || k.lag1Poeng == null || k.lag2Poeng == null) return;
 
       // Singel: sammenlign med spillerId direkte
       if (erSingelBaneStats || k.erSingel) {
@@ -68,6 +71,7 @@ function beregnSpillerstatistikk(spillere, kamper) {
         const mine  = erL1 ? k.lag1Poeng : k.lag2Poeng;
         const deres = erL1 ? k.lag2Poeng : k.lag1Poeng;
         if (mine > deres) seire++;
+        spilteKamper++;
         for_ += mine; imot += deres;
         return;
       }
@@ -89,20 +93,36 @@ function beregnSpillerstatistikk(spillere, kamper) {
       const mine  = paaL1 ? k.lag1Poeng : k.lag2Poeng;
       const deres = paaL1 ? k.lag2Poeng : k.lag1Poeng;
       if (mine > deres) seire++;
+      spilteKamper++;
       for_ += mine; imot += deres;
     });
     return {
       spillerId: spiller.id,
       navn:      spiller.navn ?? 'Ukjent',
       seire, for: for_, imot, diff: for_ - imot,
+      spilteKamper,
     };
   });
+}
+
+// Seiersandel i stedet for antall seire: i en fullført runde har alle på
+// banen spilt like mange kamper, så rekkefølgen blir identisk med før.
+// Når admin avslutter runden tidlig (særlig på 5-spillerbaner der én hviler
+// per kamp) kan spillerne ha spilt ulikt antall kamper — da blir andelen
+// rettferdig, mens antall seire ville favorisert dem som ikke har hvilt.
+// Kryssmultiplikasjon gir eksakt sammenligning uten avrundingsfeil.
+function _sammenlignSeiersandel(a, b) {
+  const ka = a.spilteKamper ?? 0;
+  const kb = b.spilteKamper ?? 0;
+  if (ka && kb) return b.seire * ka - a.seire * kb;
+  // Minst én har ingen spilte kamper → andel 0 for den
+  return (kb ? b.seire / kb : 0) - (ka ? a.seire / ka : 0);
 }
 
 function sorterRangering(stats) {
   if (!stats?.length) return [];
   return [...stats]
-    .sort((a, b) => b.seire - a.seire || b.diff - a.diff || b.for - a.for || (b.rating ?? STARTRATING) - (a.rating ?? STARTRATING))
+    .sort((a, b) => _sammenlignSeiersandel(a, b) || b.diff - a.diff || b.for - a.for || (b.rating ?? STARTRATING) - (a.rating ?? STARTRATING))
     .map((s, i) => ({ ...s, baneRang: i + 1 }));
 }
 

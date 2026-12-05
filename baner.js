@@ -17,7 +17,7 @@
 import {
   db, SAM, STARTRATING, PARTER_6_DOBBEL, PARTER_6_SINGEL,
   collection, doc, addDoc, getDoc, updateDoc,
-  query, where, getDocs, writeBatch, serverTimestamp,
+  query, where, getDocs, writeBatch, serverTimestamp, runTransaction,
 } from './firebase.js';
 import { app, erMix, erKval } from './state.js';
 import { getParter, erSingelBane, hentParter } from './rotasjon.js';
@@ -73,10 +73,15 @@ export function erAlleBanerFerdig() {
     const n = bane?.spillere?.length ?? 0;
     if (n < 2) return false;
     if (erMixEllerKval()) return kampStatusCache[`bane${bane.baneNr}_1`]?.ferdig === true;
-    if (erSingelBane(bane)) return kampStatusCache[`bane${bane.baneNr}_1`]?.ferdig === true;
+    if (erSingelBane(bane)) {
+      const k = kampStatusCache[`bane${bane.baneNr}_1`];
+      return k?.ferdig === true || k?.avbrutt === true;
+    }
     const parter = hentParter(bane, false, app.er6SpillerFormat);
     return parter.every(par => {
       const k = kampStatusCache[`bane${bane.baneNr}_${par.nr}`];
+      // Kamper avsluttet av admin via «Avslutt runde nå» regnes som ferdige
+      if (k?.avbrutt === true) return true;
       return app.scoringsFormat === 'best_of_3' ? k?.bekreftet === true : k?.ferdig === true;
     });
   });
@@ -294,6 +299,7 @@ export function visBaner() {
     if (erSingel) {
       const k      = kampStatusCache[`bane${bane.baneNr}_1`];
       const ferdig = k?.ferdig === true;
+      const avbruttSingel = k?.avbrutt === true;
       const s      = bane.spillere;
       const rad = `<div class="kamp-rad">
         <div class="kamp-nummer">K1</div>
@@ -317,7 +323,7 @@ export function visBaner() {
             <div class="bane-nummer-stor" style="color:var(--yellow)">${bane.baneNr}</div>
             <div>
               <div style="font-size:13px;text-transform:uppercase;letter-spacing:1.5px;color:var(--muted2);display:flex;align-items:center;gap:6px">Singel ${singelMerke} ${spillTilMerke}</div>
-              <div style="font-size:15px;color:${ferdig?'var(--green2)':'var(--muted2)'};font-weight:600">${ferdig?'✓ Ferdig':'Mangler poeng'}</div>
+              <div style="font-size:15px;color:${avbruttSingel?'var(--orange)':ferdig?'var(--green2)':'var(--muted2)'};font-weight:600">${avbruttSingel?'⏱ Avsluttet av admin':ferdig?'✓ Ferdig':'Mangler poeng'}</div>
             </div>
           </div>
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--muted)" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg>
@@ -338,6 +344,8 @@ export function visBaner() {
       const erB3 = app.scoringsFormat === 'best_of_3';
       const b3Games = erB3 ? (k?.games ?? []) : [];
       const b3Bekreftet = erB3 && k?.bekreftet === true;
+      // Kamp avsluttet av admin via «Avslutt runde nå» (telt med stilling, eller droppet)
+      const kampAvbrutt = k?.avbrutt === true;
       const b3Stilling = erB3 ? (() => {
         let l1 = 0, l2 = 0;
         b3Games.filter(Boolean).forEach(g => { if (g.l1 > g.l2) l1++; else if (g.l2 > g.l1) l2++; });
@@ -352,6 +360,12 @@ export function visBaner() {
             const gameListe = b3Games.filter(Boolean).map((g, i) =>
               `<span style="font-size:10px;color:var(--muted2);white-space:nowrap">G${i+1}: ${g.l1}-${g.l2}</span>`
             ).join('<span style="color:var(--border2);margin:0 2px">·</span>');
+            if (kampAvbrutt) {
+              return `<div class="${ferdig ? 'poeng-ferdig' : 'poeng-mangler'}" style="display:flex;flex-direction:column;align-items:center;gap:2px;min-width:54px;padding:4px 6px;border-radius:8px;font-size:15px;font-weight:700">
+                ${ferdig ? `${k.lag1Poeng}–${k.lag2Poeng}` : '—'}
+                <span style="font-size:10px;color:var(--orange);white-space:nowrap">⏱ ${ferdig ? 'avbrutt' : 'droppet'}</span>
+              </div>`;
+            }
             const lagreKnapp = !b3Bekreftet && b3Stilling?.ferdig
               ? `<button class="knapp knapp-gronn" style="font-size:10px;padding:2px 7px;font-family:'Bebas Neue',cursive;margin-top:2px" onclick="event.stopPropagation();_apneBestAv3FraKort(${bane.baneNr},${par.nr})">LAGRE</button>`
               : '';
@@ -361,7 +375,9 @@ export function visBaner() {
               ${lagreKnapp}
             </div>`;
           })()
-        : `<div class="kamp-poeng-merke ${ferdig ? 'poeng-ferdig' : 'poeng-mangler'}">${ferdig ? `${k.lag1Poeng}–${k.lag2Poeng}` : '—'}</div>`;
+        : kampAvbrutt
+          ? `<div class="kamp-poeng-merke ${ferdig ? 'poeng-ferdig' : 'poeng-mangler'}" style="display:flex;flex-direction:column;align-items:center">${ferdig ? `${k.lag1Poeng}–${k.lag2Poeng}` : '—'}<span style="font-size:10px;color:var(--orange);white-space:nowrap">⏱ ${ferdig ? 'avbrutt' : 'droppet'}</span></div>`
+          : `<div class="kamp-poeng-merke ${ferdig ? 'poeng-ferdig' : 'poeng-mangler'}">${ferdig ? `${k.lag1Poeng}–${k.lag2Poeng}` : '—'}</div>`;
 
       // Highlight laget som leder i best-av-3
       const lag1Farge = erB3 && b3Stilling
@@ -390,7 +406,11 @@ export function visBaner() {
         ${poengMerkeHTML}
       </div>`;
     }).join('');
-    const alleFerdig = parter.every(par => kampStatusCache[`bane${bane.baneNr}_${par.nr}`]?.ferdig === true);
+    const alleFerdig = parter.every(par => {
+      const kp = kampStatusCache[`bane${bane.baneNr}_${par.nr}`];
+      return kp?.ferdig === true || kp?.avbrutt === true;
+    });
+    const harAvbrutt = parter.some(par => kampStatusCache[`bane${bane.baneNr}_${par.nr}`]?.avbrutt === true);
     const bane5merke = antallSpillere === 5
       ? `<span style="font-size:12px;background:rgba(234,88,12,.15);color:var(--orange);border-radius:4px;padding:2px 7px;font-weight:700;letter-spacing:.5px">5 SPL</span>`
       : '';
@@ -407,7 +427,7 @@ export function visBaner() {
           <div class="bane-nummer-stor">${bane.baneNr}</div>
           <div>
             <div style="font-size:13px;text-transform:uppercase;letter-spacing:1.5px;color:var(--muted2);display:flex;align-items:center;gap:6px">Bane ${bane5merke} ${dobbelMerke} ${spillTilMerke}</div>
-            <div style="font-size:15px;color:${alleFerdig?'var(--green2)':'var(--muted2)'};font-weight:600">${alleFerdig?'✓ Ferdig':'Mangler poeng'}</div>
+            <div style="font-size:15px;color:${alleFerdig&&harAvbrutt?'var(--orange)':alleFerdig?'var(--green2)':'var(--muted2)'};font-weight:600">${alleFerdig&&harAvbrutt?'⏱ Avsluttet av admin':alleFerdig?'✓ Ferdig':'Mangler poeng'}</div>
           </div>
         </div>
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--muted)" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg>
@@ -433,6 +453,19 @@ export function visBaner() {
 // ════════════════════════════════════════════════════════
 // POENGREGISTRERING + VALIDERING
 // ════════════════════════════════════════════════════════
+/**
+ * Merker poengskjermen med runden og økten den ble åpnet for. poeng.js
+ * sjekker dette før autolagring, slik at poeng tastet inn etter at admin
+ * har gått videre til neste runde ikke havner på samme bane/kamp i den
+ * NYE runden.
+ */
+function _merkPoengSkjermRunde() {
+  const el = document.getElementById('poeng-kamper');
+  if (!el) return;
+  el.dataset.runde     = String(app.runde);
+  el.dataset.treningid = app.treningId ?? '';
+}
+
 export function apnePoenginput(baneNr) {
   const bane = (app.baneOversikt ?? []).find(b => b.baneNr === baneNr);
   const erSingelBanePi = erSingelBane(bane);
@@ -468,6 +501,7 @@ export function apnePoenginput(baneNr) {
   // Mix: hent spillernavn fra kampdata (K1) i stedet for bane.spillere
   const mixKamp = erMixEllerKval() ? (kampStatusCache[`bane${baneNr}_1`] ?? null) : null;
 
+  _merkPoengSkjermRunde();
   document.getElementById('poeng-kamper').innerHTML = parter.map((par, i) => {
     const e   = eksisterende[par.nr];
     const s   = bane.spillere;
@@ -641,6 +675,7 @@ export function apneEnkeltKamp(baneNr, kampNr) {
     </div>`;
   }
 
+  _merkPoengSkjermRunde();
   document.getElementById('poeng-kamper').innerHTML = kortHTML;
   _naviger('poeng');
   oppdaterPoengNav();
@@ -663,6 +698,8 @@ let _b3Par       = null;   // par-objekt (hvem spiller mot hvem)
 let _b3Games     = [];     // [{l1, l2}, ...] — registrerte games
 let _b3AktivGame = 0;      // 0-basert indeks
 let _b3Bekreftet = false;
+let _b3Runde     = null;   // runden modalen ble åpnet i — hindrer lagring inn i ny runde
+let _b3Avbrutt   = false;  // kampen er avsluttet av admin («Avslutt runde nå») — låst
 // Kjede av pågående autolagringer — LAGRE venter på denne, slik at en
 // autolagring (ferdig:false) aldri kan lande etter den endelige lagringen.
 let _b3Autolagring = Promise.resolve();  // true etter at sluttresultat er bekreftet — blokkerer redigering
@@ -694,8 +731,10 @@ function _apneBestAv3Modal(bane, parOverstyr) {
     _b3AktivGame = stilling.ferdig ? innlastede.length - 1 : innlastede.length;
     _b3AktivGame = Math.min(_b3AktivGame, 2);
   }
-  // Blokkert hvis allerede bekreftet
-  _b3Bekreftet = cached?.bekreftet === true;
+  // Blokkert hvis allerede bekreftet, eller avsluttet av admin via «Avslutt runde nå»
+  _b3Avbrutt   = cached?.avbrutt === true;
+  _b3Bekreftet = cached?.bekreftet === true || _b3Avbrutt;
+  _b3Runde     = app.runde;
 
   _hentEllerLagB3Modal(l1n, l2n);
   _b3OppdaterUI();
@@ -834,6 +873,7 @@ window.b3VelgPoeng = function(felt, verdi) {
     const ctx = {
       baneNr: _b3Bane?.baneNr,
       par:    _b3Par,
+      runde:  _b3Runde,
       games:  _b3Games.map(g => g ? { ...g } : null),
     };
     const gameKopi = { ...game };
@@ -871,6 +911,15 @@ async function _b3AutolagreGame(gameIdx, game, ctx) {
   if (!db || !app.treningId || !ctx?.baneNr || !ctx?.par) return;
   const baneNr = ctx.baneNr;
   const par    = ctx.par;
+
+  // Runden er avsluttet mens modalen var åpen — ikke skriv inn i den nye runden
+  if (ctx.runde != null && ctx.runde !== app.runde) {
+    throw new Error('Runden er allerede avsluttet — gamet ble ikke lagret.');
+  }
+  // Admin har avsluttet kampen via «Avslutt runde nå» — ikke overskriv resultatet
+  if (kampStatusCache[`bane${baneNr}_${par.nr}`]?.avbrutt === true) {
+    throw new Error('Kampen er avsluttet av admin — gamet ble ikke lagret.');
+  }
 
   // Hent eller finn kamp-ID
   const kampId = await _hentKampDokIdB3(`bane${baneNr}`, par.nr);
@@ -972,7 +1021,7 @@ function _b3OppdaterUI() {
     if (_b3Bekreftet) {
       lagreKnapp.disabled = true;
       lagreKnapp.style.opacity = '0.4';
-      lagreKnapp.textContent = '✓ BEKREFTET';
+      lagreKnapp.textContent = _b3Avbrutt ? '⏱ AVSLUTTET AV ADMIN' : '✓ BEKREFTET';
     } else {
       lagreKnapp.disabled = !stilling.ferdig;
       lagreKnapp.style.opacity = stilling.ferdig ? '1' : '0.4';
@@ -985,6 +1034,18 @@ window.b3LagreKamp = async function() {
   if (_b3Bekreftet) return;
   const stilling = _b3Stilling();
   if (!stilling.ferdig) return;
+
+  if (_b3Runde != null && _b3Runde !== app.runde) {
+    visMelding('Runden er allerede avsluttet — kampen ble ikke lagret.', 'advarsel');
+    window.b3LukkModal();
+    return;
+  }
+  // Admin har avsluttet kampen via «Avslutt runde nå» mens modalen var åpen
+  if (kampStatusCache[`bane${_b3Bane?.baneNr}_${_b3Par?.nr}`]?.avbrutt === true) {
+    visMelding('Kampen er avsluttet av admin — resultatet ble ikke endret.', 'advarsel');
+    window.b3LukkModal();
+    return;
+  }
 
   const bane      = _b3Bane;
   const par       = _b3Par;
@@ -2477,3 +2538,257 @@ export async function bekreftSluttfase() {
   }
 }
 window.bekreftSluttfase = bekreftSluttfase;
+
+// ════════════════════════════════════════════════════════
+// AVSLUTT RUNDE NÅ (admin, kun konkurransemodus)
+// ────────────────────────────────────────────────────────
+// Lar admin avslutte runden selv om noen baner ikke er ferdige.
+//  • Kamper som pågår registreres med stillingen slik den er
+//    (ferdig:true, avbrutt:true) og teller både i baneplasseringen
+//    og i ratingen — akkurat som en vanlig kamp.
+//  • Kamper uten stilling (eller 0–0) droppes (avbrutt:true, ferdig:false)
+//    og teller ingen steder.
+// Deretter vises runderesultatet, og admin går videre som vanlig.
+// ════════════════════════════════════════════════════════
+
+/** true når kampen allerede er ferdig i gjeldende scoringsformat. */
+function _erKampFerdig(k) {
+  if (!k) return false;
+  if (k.avbrutt === true) return true;
+  return app.scoringsFormat === 'best_of_3' ? k.bekreftet === true : k.ferdig === true;
+}
+
+/** Bygger listen over uferdige kamper i gjeldende runde. */
+function _hentUferdigeKamper() {
+  const erB3 = app.scoringsFormat === 'best_of_3';
+  const liste = [];
+  (app.baneOversikt ?? []).forEach(bane => {
+    const s = bane.spillere ?? [];
+    const erSingel = erSingelBane(bane);
+    if (!erSingel && s.length < 4) return;
+    const parter = hentParter(bane, false, app.er6SpillerFormat);
+    parter.forEach(par => {
+      const k = kampStatusCache[`bane${bane.baneNr}_${par.nr}`];
+      if (_erKampFerdig(k)) return;
+      const navn = (idx) => s[idx]?.navn ?? '?';
+      const lag1 = erSingel ? navn(0) : `${navn(par.lag1[0])} + ${navn(par.lag1[1])}`;
+      const lag2 = erSingel ? navn(1) : `${navn(par.lag2[0])} + ${navn(par.lag2[1])}`;
+      // Best av 3: forhåndsutfyll med games-stillingen som er autolagret
+      let forslag = null;
+      if (erB3 && k?.games?.length) {
+        let g1 = 0, g2 = 0;
+        k.games.filter(Boolean).forEach(g => { if (g.l1 > g.l2) g1++; else if (g.l2 > g.l1) g2++; });
+        forslag = { l1: g1, l2: g2 };
+      }
+      liste.push({
+        baneNr:   bane.baneNr,
+        kampNr:   par.nr,
+        lag1, lag2,
+        maks:     erB3 ? 2 : (bane.maksPoeng ?? app.poengPerKamp ?? 15),
+        harHviler: !erSingel && par.hviler != null && !!s[par.hviler],
+        games:    erB3 ? (k?.games ?? []).filter(Boolean) : [],
+        forslag,
+      });
+    });
+  });
+  return liste;
+}
+
+function _hentEllerLagAvsluttRundeModal() {
+  let modal = document.getElementById('modal-avslutt-runde');
+  if (modal) return modal;
+  modal = document.createElement('div');
+  modal.id = 'modal-avslutt-runde';
+  modal.className = 'modal-bakgrunn';
+  modal.style.display = 'none';
+  modal.onclick = e => { if (e.target === modal) lukkAvsluttRundeModal(); };
+  modal.innerHTML = `
+    <div class="modal" style="border-radius:22px 22px 0 0;max-height:90vh;overflow-y:auto;padding-bottom:calc(24px + var(--safe-bottom))">
+      <div class="modal-tittel">⏱ Avslutt runde nå</div>
+      <div id="avslutt-runde-info" style="font-size:15px;color:var(--muted2);line-height:1.5;margin-bottom:14px"></div>
+      <div id="avslutt-runde-innhold"></div>
+      <div id="avslutt-runde-feil" style="color:var(--red2);font-size:14px;min-height:18px;margin:6px 0 10px;text-align:center"></div>
+      <div class="modal-knapper">
+        <button class="knapp knapp-omriss" style="flex:1" onclick="lukkAvsluttRundeModal()">Avbryt</button>
+        <button class="knapp knapp-fare" id="avslutt-runde-bekreft" style="flex:2;font-family:'Bebas Neue',cursive;font-size:21px;letter-spacing:1px" onclick="bekreftAvsluttRunde()">AVSLUTT RUNDE →</button>
+      </div>
+    </div>`;
+  document.body.appendChild(modal);
+  return modal;
+}
+
+export function apneAvsluttRundeModal() {
+  if (!app.treningId) return;
+  if (erMixEllerKval()) {
+    visMelding('«Avslutt runde nå» er kun tilgjengelig i konkurransemodus.', 'advarsel');
+    return;
+  }
+  const vis = () => {
+    const uferdige = _hentUferdigeKamper();
+    if (!uferdige.length) {
+      visMelding('Alle kamper i runden er allerede ferdige.');
+      return;
+    }
+    const erB3  = app.scoringsFormat === 'best_of_3';
+    const modal = _hentEllerLagAvsluttRundeModal();
+    modal.dataset.runde = String(app.runde);
+
+    document.getElementById('avslutt-runde-info').innerHTML = erB3
+      ? `Fyll inn <strong style="color:var(--white)">vunne games</strong> for kamper som pågår. Gamet som spilles nå gis til laget som leder.
+         Tomt eller 0–0 = kampen droppes. Resultatene teller i plassering <strong style="color:var(--white)">og rating</strong>.`
+      : `Fyll inn <strong style="color:var(--white)">stillingen</strong> for kamper som pågår.
+         Tomt eller 0–0 = kampen droppes. Resultatene teller i plassering <strong style="color:var(--white)">og rating</strong> — likt teller som uavgjort.`;
+
+    const velger = (id, maks, verdi) => `<select id="${id}" class="sammenlign-velger" style="width:76px;text-align:center;padding:9px 8px;font-size:17px">
+        <option value="">–</option>
+        ${Array.from({ length: maks + 1 }, (_, n) => `<option value="${n}" ${verdi === n ? 'selected' : ''}>${n}</option>`).join('')}
+      </select>`;
+
+    let html = '';
+    let forrigeBane = null;
+    uferdige.forEach((u, idx) => {
+      if (u.baneNr !== forrigeBane) {
+        html += `<div style="font-size:13px;text-transform:uppercase;letter-spacing:1.5px;color:var(--accent2);font-weight:600;margin:12px 0 6px">Bane ${u.baneNr}</div>`;
+        forrigeBane = u.baneNr;
+      }
+      const gamesTekst = u.games.length
+        ? `<div style="font-size:12px;color:var(--muted2);margin-top:2px">Games: ${u.games.map(g => `${g.l1}-${g.l2}`).join(', ')}</div>`
+        : '';
+      html += `<div style="display:flex;align-items:center;gap:10px;padding:10px 12px;background:var(--navy3);border:1px solid var(--border);border-radius:10px;margin-bottom:6px">
+        <div style="flex:1;min-width:0">
+          <div style="font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:1px">K${u.kampNr}${erB3 ? ' · games' : ` · til ${u.maks}`}</div>
+          <div style="font-size:15px;color:var(--white);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escHtml(u.lag1)}</div>
+          <div style="font-size:15px;color:var(--white);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escHtml(u.lag2)}</div>
+          ${gamesTekst}
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px;flex-shrink:0">
+          ${velger(`ar-${idx}-l1`, u.maks, u.forslag?.l1 ?? null)}
+          ${velger(`ar-${idx}-l2`, u.maks, u.forslag?.l2 ?? null)}
+        </div>
+      </div>`;
+    });
+    document.getElementById('avslutt-runde-innhold').innerHTML = html;
+    document.getElementById('avslutt-runde-feil').textContent = '';
+    const knapp = document.getElementById('avslutt-runde-bekreft');
+    if (knapp) { knapp.disabled = false; knapp.textContent = 'AVSLUTT RUNDE →'; }
+    modal._uferdige = uferdige;
+    modal.style.display = 'flex';
+  };
+  if (typeof window.krevAdmin === 'function') {
+    window.krevAdmin('Avslutt runde', 'Kun administrator kan avslutte runden før alle baner er ferdige.', vis);
+  } else {
+    vis();
+  }
+}
+window.apneAvsluttRundeModal = apneAvsluttRundeModal;
+
+export function lukkAvsluttRundeModal() {
+  const modal = document.getElementById('modal-avslutt-runde');
+  if (modal) modal.style.display = 'none';
+}
+window.lukkAvsluttRundeModal = lukkAvsluttRundeModal;
+
+export async function bekreftAvsluttRunde() {
+  const modal  = document.getElementById('modal-avslutt-runde');
+  const feilEl = document.getElementById('avslutt-runde-feil');
+  const knapp  = document.getElementById('avslutt-runde-bekreft');
+  const uferdige = modal?._uferdige ?? [];
+  if (!db || !app.treningId || !modal) return;
+
+  const runde = Number(modal.dataset.runde);
+  if (runde !== app.runde) {
+    lukkAvsluttRundeModal();
+    visMelding('Runden er allerede avsluttet.', 'advarsel');
+    return;
+  }
+
+  // ── Les og valider inndata ─────────────────────────────
+  const erB3 = app.scoringsFormat === 'best_of_3';
+  const valg = [];
+  for (let idx = 0; idx < uferdige.length; idx++) {
+    const u  = uferdige[idx];
+    const v1 = document.getElementById(`ar-${idx}-l1`)?.value ?? '';
+    const v2 = document.getElementById(`ar-${idx}-l2`)?.value ?? '';
+    const navn = `Bane ${u.baneNr} K${u.kampNr}`;
+    if (v1 === '' && v2 === '') { valg.push({ ...u, droppes: true }); continue; }
+    if (v1 === '' || v2 === '') { feilEl.textContent = `${navn}: fyll inn begge eller ingen.`; return; }
+    const l1 = parseInt(v1, 10), l2 = parseInt(v2, 10);
+    if (l1 === 0 && l2 === 0) { valg.push({ ...u, droppes: true }); continue; }
+    if (erB3) {
+      if (l1 > 2 || l2 > 2 || (l1 === 2 && l2 === 2)) { feilEl.textContent = `${navn}: ugyldig games-stilling.`; return; }
+    } else if (l1 + l2 > u.maks) {
+      feilEl.textContent = `${navn}: ${l1} + ${l2} er mer enn ${u.maks} poeng.`; return;
+    }
+    valg.push({ ...u, droppes: false, l1, l2 });
+  }
+  feilEl.textContent = '';
+  if (knapp) { knapp.disabled = true; knapp.textContent = 'Lagrer…'; }
+
+  try {
+    // Hent kamp-IDer for runden ferskt (cachen kan mangle ID for kamper som
+    // ikke er rørt ennå).
+    const snap = await getDocs(query(
+      collection(db, SAM.KAMPER),
+      where('treningId', '==', app.treningId),
+      where('rundeNr',   '==', runde),
+    ));
+    const idMap = {};
+    snap.docs.forEach(d => { const k = d.data(); idMap[`${k.baneNr}_${k.kampNr}`] = d.id; });
+
+    let hoppetOver = 0;
+    await runTransaction(db, async (tx) => {
+      const tRef  = doc(db, SAM.TRENINGER, app.treningId);
+      const tSnap = await tx.get(tRef);
+      if (!tSnap.exists()) throw new Error('Økt ikke funnet.');
+      const t = tSnap.data();
+      if (t.status !== 'aktiv')        throw new Error('Økten er allerede avsluttet.');
+      if (t.gjeldendRunde !== runde)   throw new Error('Runden er allerede avsluttet av en annen bruker.');
+      const laastMs = t.laastTid?.toMillis?.() ?? 0;
+      if (t.laast === true && laastMs > 0 && Date.now() - laastMs < 90 * 1000) {
+        throw new Error('En annen bruker jobber akkurat nå. Vent litt og prøv igjen.');
+      }
+
+      const refs = valg.map(v => {
+        const id = idMap[`bane${v.baneNr}_${v.kampNr}`];
+        return id ? doc(db, SAM.KAMPER, id) : null;
+      });
+      // Alle lesinger før skrivinger (krav i Firestore-transaksjoner)
+      const kampSnaps = await Promise.all(refs.map(r => r ? tx.get(r) : Promise.resolve(null)));
+
+      valg.forEach((v, i) => {
+        const ks = kampSnaps[i];
+        if (!ks?.exists()) { hoppetOver++; return; }
+        // Kampen ble fullført på en annen enhet i mellomtiden — ikke overskriv
+        if (_erKampFerdig(ks.data())) { hoppetOver++; return; }
+        if (v.droppes) {
+          tx.update(refs[i], { avbrutt: true });
+          return;
+        }
+        const oppdatering = {
+          lag1Poeng: v.l1,
+          lag2Poeng: v.l2,
+          ferdig:    true,
+          avbrutt:   true,
+          dato:      serverTimestamp(),
+        };
+        if (erB3) oppdatering.bekreftet = true;
+        else if (v.harHviler) oppdatering.hvilerPoeng = Math.ceil((v.l1 + v.l2) / 2);
+        tx.update(refs[i], oppdatering);
+      });
+    });
+
+    lukkAvsluttRundeModal();
+    window.b3LukkModal?.();
+    visMelding(hoppetOver
+      ? `Runden er avsluttet (${hoppetOver} kamp${hoppetOver === 1 ? '' : 'er'} var allerede ferdig).`
+      : 'Runden er avsluttet.');
+    // Kamp-lytteren oppdaterer cachen; resultatet hentes uansett ferskt fra Firestore
+    await window.visRundeResultat?.();
+  } catch (e) {
+    console.error('[bekreftAvsluttRunde]', e);
+    feilEl.textContent = e?.message ?? 'Lagring feilet.';
+  } finally {
+    if (knapp) { knapp.disabled = false; knapp.textContent = 'AVSLUTT RUNDE →'; }
+  }
+}
+window.bekreftAvsluttRunde = bekreftAvsluttRunde;
